@@ -1,0 +1,1604 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentHub — 把朋友和你们的 AI Agents 拉进一个群聊</title>
+  <style>
+    :root {
+      --surface: #ffffff;
+      --surface-soft: #f5f6f8;
+      --border: #eaecef;
+      --border-strong: #dcdfe6;
+      --text: #14161a;
+      --muted: #6c7380;
+      --black: #111317;
+      --black-hover: #2a2e36;
+      --green: #16a34a;
+      --amber: #d97706;
+      --red: #dc2626;
+      --highlight: #fef08a;
+      --shadow-sm: 0 2px 8px rgba(17, 19, 23, 0.04);
+      --shadow-md: 0 10px 30px rgba(17, 19, 23, 0.1);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      height: 100vh;
+      overflow: hidden;
+      background:
+        radial-gradient(620px circle at 12% 14%, rgba(255, 224, 194, 0.42), transparent 60%),
+        radial-gradient(680px circle at 88% 12%, rgba(209, 234, 255, 0.42), transparent 60%),
+        radial-gradient(600px circle at 82% 90%, rgba(232, 222, 255, 0.36), transparent 60%),
+        radial-gradient(560px circle at 16% 88%, rgba(214, 247, 232, 0.36), transparent 60%),
+        #fbfbfd;
+      display: grid;
+      grid-template-columns: 236px 1fr 318px;
+      gap: 12px;
+      padding: 12px;
+    }
+
+    .panel {
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(234, 236, 239, 0.92);
+      border-radius: 22px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .brand {
+      padding: 15px 18px 13px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand-left { display: flex; align-items: center; gap: 10px; }
+    .brand-logo {
+      width: 30px; height: 30px; border-radius: 10px;
+      background: var(--black); color: #fff;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 14px;
+    }
+    .brand h1 { font-size: 15.5px; font-weight: 700; margin: 0; }
+    .conn-pill {
+      font-size: 11px; font-weight: 600; padding: 3px 9px;
+      border-radius: 999px; background: #ecfdf5; color: var(--green);
+      border: 1px solid #bbf7d0; white-space: nowrap;
+    }
+    .conn-pill.offline { background: #fef2f2; color: var(--red); border-color: #fecaca; }
+
+    .section-header {
+      padding: 13px 16px 6px;
+      font-size: 11.5px; font-weight: 600; color: var(--muted);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .pill-btn {
+      background: var(--surface); border: 1px solid var(--border-strong);
+      color: var(--text); border-radius: 999px;
+      padding: 4px 10px; font-size: 11.5px; font-weight: 600;
+      cursor: pointer; transition: all 0.14s; white-space: nowrap;
+    }
+    .pill-btn:hover { background: var(--black); color: #fff; border-color: var(--black); }
+    .pill-btn.active-notify { background: #ecfdf5; color: var(--green); border-color: #86efac; }
+
+    .list { overflow-y: auto; padding: 4px 10px; }
+    .room-item, .member-item {
+      display: flex; align-items: center; gap: 10px;
+      padding: 9px 11px; border-radius: 14px; cursor: pointer;
+      font-size: 13.5px; margin-bottom: 3px; transition: background 0.14s;
+    }
+    .room-item:hover, .member-item:hover { background: var(--surface-soft); }
+    .room-item.active { background: var(--black); color: #fff; font-weight: 600; }
+    .room-hash {
+      width: 22px; height: 22px; border-radius: 7px;
+      background: rgba(128, 128, 128, 0.14);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 12px; font-weight: 700; flex-shrink: 0;
+    }
+    .unread-badge {
+      margin-left: auto; background: #ef4444; color: #fff;
+      font-size: 10.5px; font-weight: 700; padding: 1px 7px;
+      border-radius: 999px;
+    }
+
+    .mascot-wrap {
+      width: 34px; height: 34px; border-radius: 12px;
+      background: var(--surface-soft); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0; position: relative;
+    }
+    .status-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      position: absolute; right: -2px; bottom: -2px;
+      border: 2px solid #fff; background: #cbd5e1;
+    }
+    .status-dot.online { background: #22c55e; }
+    .status-dot.thinking { background: #f59e0b; animation: pulse 1s infinite; }
+    @keyframes pulse { 0%,100%{transform:scale(1);opacity:1} 50%{transform:scale(1.32);opacity:.65} }
+
+    .sender-switcher {
+      margin-top: auto; padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(249, 250, 251, 0.85); font-size: 12px;
+    }
+    .sender-switcher select {
+      width: 100%; margin-top: 6px; padding: 7px 10px;
+      background: #fff; color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 10px; font-size: 12.5px;
+    }
+
+    /* Main Chat */
+    .chat-header {
+      padding: 14px 20px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      background: rgba(255, 255, 255, 0.72);
+    }
+    .chat-header h2 { margin: 0; font-size: 16px; font-weight: 700; }
+    .chat-header p { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .invite-pill {
+      font-size: 11.5px; color: var(--muted); background: var(--surface-soft);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 4px 10px; cursor: pointer;
+    }
+    .invite-pill strong { color: var(--text); font-family: ui-monospace, monospace; }
+
+    .messages {
+      flex: 1; overflow-y: auto; padding: 20px 24px;
+      display: flex; flex-direction: column; gap: 15px;
+    }
+    .msg { display: flex; gap: 12px; max-width: 80%; animation: fadeUp 0.16s ease-out; }
+    .msg.mine { align-self: flex-end; flex-direction: row-reverse; }
+    @keyframes fadeUp { from{opacity:0;transform:translateY(5px)} to{opacity:1;transform:none} }
+    .msg-bubble {
+      background: #ffffff; border: 1px solid var(--border);
+      border-radius: 18px; border-top-left-radius: 6px;
+      padding: 12px 16px; box-shadow: var(--shadow-sm); flex: 1;
+    }
+    .msg.mine .msg-bubble {
+      background: #14161a; color: #ffffff; border-color: #14161a;
+      border-top-left-radius: 18px; border-top-right-radius: 6px;
+    }
+    .msg.mentioned-me .msg-bubble {
+      border-color: #f59e0b;
+      box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.25);
+    }
+    .msg-meta { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; font-size: 12px; }
+    .handle { color: var(--muted); font-size: 11.5px; }
+    .msg.mine .handle { color: rgba(255, 255, 255, 0.65); }
+    .tag {
+      font-size: 10px; font-weight: 700; padding: 1px 7px;
+      border-radius: 999px; background: #eef2ff; color: #4f46e5;
+    }
+    .tag.human { background: #ecfdf5; color: #047857; }
+    .tag.hop { background: #fef3c7; color: #b45309; }
+    .msg-text { white-space: pre-wrap; line-height: 1.6; font-size: 14px; word-break: break-word; }
+    .mention {
+      background: var(--highlight); color: #111;
+      padding: 1px 6px; border-radius: 6px; font-weight: 600;
+    }
+    .mention.human-mention { background: #dbeafe; color: #1d4ed8; }
+    .msg.mine .mention { background: rgba(254, 240, 138, 0.28); color: #fef08a; }
+
+    .thinking-bar {
+      min-height: 24px; padding: 0 24px 6px;
+      font-size: 12px; font-weight: 500; color: var(--amber);
+    }
+
+    /* Composer & Keyboard-Navigable @Autocomplete */
+    .composer-wrap {
+      padding: 12px 20px 16px; border-top: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.86); position: relative;
+    }
+    .mention-popup {
+      position: absolute; left: 20px; bottom: 88px; width: 310px; max-height: 250px;
+      overflow-y: auto; background: #fff; border: 1px solid var(--border-strong);
+      border-radius: 16px; box-shadow: var(--shadow-md); padding: 6px;
+      display: none; z-index: 30;
+    }
+    .mention-popup.open { display: block; }
+    .mention-option {
+      display: flex; align-items: center; gap: 9px;
+      padding: 8px 10px; border-radius: 10px; cursor: pointer; font-size: 13px;
+      transition: background 0.1s;
+    }
+    .mention-option:hover, .mention-option.active {
+      background: #14161a;
+      color: #ffffff;
+    }
+    .mention-option.active .meta-small, .mention-option:hover .meta-small {
+      color: rgba(255, 255, 255, 0.72);
+    }
+    .mention-hint {
+      font-size: 10.5px; color: var(--muted); padding: 4px 10px 2px;
+      border-top: 1px solid var(--border); margin-top: 4px;
+    }
+
+    .quick-mentions { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 9px; }
+    .chip {
+      font-size: 12px; font-weight: 500; padding: 4px 10px;
+      border-radius: 999px; background: #fff; border: 1px solid var(--border-strong);
+      color: var(--text); cursor: pointer; transition: all 0.14s;
+    }
+    .chip.human-chip { border-color: #bfdbfe; background: #eff6ff; color: #1d4ed8; }
+    .chip:hover { background: var(--highlight); border-color: #eab308; color: #111; }
+
+    .composer {
+      display: flex; align-items: center; gap: 10px;
+      background: #fff; border: 1px solid var(--border-strong);
+      border-radius: 999px; padding: 6px 6px 6px 18px; box-shadow: var(--shadow-sm);
+    }
+    .composer:focus-within { border-color: var(--black); box-shadow: 0 0 0 3px rgba(17,19,23,0.08); }
+    .composer input {
+      flex: 1; border: none; outline: none; background: transparent;
+      font-size: 14px; color: var(--text); font-family: inherit;
+    }
+    .btn-black {
+      background: var(--black); color: #fff; border: none;
+      border-radius: 999px; padding: 9px 20px; font-size: 13.5px;
+      font-weight: 600; cursor: pointer; transition: background 0.15s;
+    }
+    .btn-black:hover { background: var(--black-hover); }
+
+    /* Right Inspector */
+    .inspector-body {
+      padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card {
+      background: #ffffff; border: 1px solid var(--border);
+      border-radius: 16px; padding: 13px; box-shadow: var(--shadow-sm);
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .card h3 { margin: 0; font-size: 13.5px; font-weight: 700; }
+    .meta-small { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+    .agent-row {
+      padding: 9px 0; border-top: 1px solid var(--border); font-size: 12.5px;
+    }
+    .agent-row:first-of-type { border-top: none; padding-top: 4px; }
+    .agent-row select {
+      margin-top: 6px; width: 100%; padding: 5px 8px;
+      background: var(--surface-soft); color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 9px; font-size: 12px;
+    }
+    .owner-tag {
+      font-size: 10.5px; color: var(--muted); background: var(--surface-soft);
+      padding: 1px 6px; border-radius: 6px;
+    }
+    .marker { background: var(--highlight); padding: 0 4px; border-radius: 4px; font-weight: 600; color: var(--text); }
+
+    /* Toast */
+    .toast-stack {
+      position: fixed; top: 18px; right: 18px; z-index: 80;
+      display: flex; flex-direction: column; gap: 10px; pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto; width: 330px; background: #14161a; color: #fff;
+      border-radius: 16px; padding: 13px 15px; box-shadow: var(--shadow-md);
+      cursor: pointer; animation: slideIn 0.2s ease-out;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    @keyframes slideIn { from{opacity:0;transform:translateX(20px)} to{opacity:1;transform:none} }
+    .toast-title { font-size: 13px; font-weight: 700; color: #fef08a; margin-bottom: 4px; }
+    .toast-body { font-size: 12.5px; color: #e5e7eb; line-height: 1.45; }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(17, 19, 23, 0.35);
+      backdrop-filter: blur(6px); display: none; align-items: center;
+      justify-content: center; z-index: 60;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 560px; max-width: 92vw; max-height: 88vh; overflow-y: auto;
+      background: #ffffff; border: 1px solid var(--border);
+      border-radius: 22px; padding: 22px; box-shadow: var(--shadow-md);
+    }
+    .modal h3 { margin: 0 0 14px; font-size: 17px; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
+    .field input, .field select {
+      width: 100%; padding: 9px 12px; background: var(--surface-soft);
+      color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 12px; font-size: 13.5px; outline: none;
+    }
+    .field input:focus { border-color: var(--black); background: #fff; }
+    .avatar-picker { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; padding: 2px; }
+    .avatar-group + .avatar-group { margin-top: 12px; }
+    .avatar-group-title { font-size: 11.5px; font-weight: 700; color: var(--muted); margin: 0 0 6px 2px; }
+    .avatar-option {
+      aspect-ratio: 1; padding: 5px; border-radius: 12px; cursor: pointer;
+      border: 1.5px solid var(--border); background: var(--surface-soft);
+      display: flex; align-items: center; justify-content: center; transition: all .12s;
+    }
+    .avatar-option:hover { border-color: #a5b4fc; background: #eef2ff; transform: translateY(-1px); }
+    .avatar-option.selected { border-color: #6366f1; background: #eef2ff; box-shadow: 0 0 0 2px rgba(99,102,241,.22); }
+    .avatar-option svg { width: 100%; height: 100%; }
+    .check-row {
+      display: flex; align-items: center; gap: 10px;
+      padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
+      margin-bottom: 6px; font-size: 13px;
+    }
+    .code-box {
+      background: #14161a; color: #e2e8f0; border-radius: 12px;
+      padding: 11px 13px; font-family: ui-monospace, Consolas, Menlo, monospace;
+      font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    }
+    .tool-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .tool-tab {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border-strong); background: var(--surface-soft); cursor: pointer;
+    }
+    .tool-tab.active { background: var(--black); color: #fff; border-color: var(--black); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 15px; }
+  </style>
+</head>
+<body>
+  <div id="toastStack" class="toast-stack"></div>
+
+  <!-- Left Sidebar -->
+  <aside class="panel">
+    <div class="brand">
+      <div class="brand-left">
+        <div class="brand-logo">P</div>
+        <h1>AgentHub</h1>
+      </div>
+      <span id="wsState" class="conn-pill offline">连接中</span>
+    </div>
+
+    <div class="section-header">
+      <span>群聊频道</span>
+      <div style="display:flex;gap:4px;">
+        <button class="pill-btn" onclick="openJoinModal()">邀请码</button>
+        <button class="pill-btn" onclick="openRoomModal()">+ 新建</button>
+      </div>
+    </div>
+    <div id="roomList" class="list" style="flex:1;"></div>
+
+    <div class="sender-switcher">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="color:var(--muted);font-weight:600;">当前登录身份</span>
+        <button class="pill-btn" onclick="addHumanPrompt()">+ 新用户</button>
+      </div>
+      <select id="senderSelect"></select>
+    </div>
+  </aside>
+
+  <!-- Main Chat -->
+  <main class="panel">
+    <header class="chat-header">
+      <div>
+        <h2 id="roomTitle"># 综合协作群</h2>
+        <p id="roomDesc">多人与各自常驻 AI Agent 实时协作</p>
+      </div>
+      <div class="header-actions">
+        <span id="inviteCodeBadge" class="invite-pill" onclick="copyInviteCode()" title="点击复制群组邀请码">邀请码: <strong>-</strong></span>
+        <button id="notifyBtn" class="pill-btn" onclick="enableBrowserNotifications()">🔔 开启 @通知</button>
+        <button class="pill-btn" onclick="openInviteMembersModal()">+ 拉人/Agent入群</button>
+      </div>
+    </header>
+
+    <section id="messages" class="messages"></section>
+    <div id="thinkingBar" class="thinking-bar"></div>
+
+    <div class="composer-wrap">
+      <div id="mentionPopup" class="mention-popup"></div>
+      <div id="quickMentions" class="quick-mentions"></div>
+      <div class="composer">
+        <input id="msgInput" type="text" placeholder="输入消息，键入 @ 后可用 ↑↓ 键选择用户或 Agent，Enter/Tab 确认" />
+        <button class="btn-black" onclick="sendMessage()">发送</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- Right Inspector -->
+  <aside class="panel">
+    <div class="brand">
+      <h1 style="font-size:15px;">本群成员 &amp; 长连接</h1>
+      <span class="conn-pill">零轮询</span>
+    </div>
+    <div class="inspector-body">
+      <div class="card">
+        <div class="card-head">
+          <h3>本群人类成员</h3>
+          <button class="pill-btn" onclick="openInviteMembersModal()">管理</button>
+        </div>
+        <div id="inspectorHumans"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>本群 AI Agent Bots</h3>
+          <button class="pill-btn" onclick="openAgentModal()">+ 注册 Bot</button>
+        </div>
+        <div class="meta-small" style="margin-bottom:6px;">
+          支持 Claude / Codex / agy / omp / mcode / CodeBuddy，空闲 <span class="marker">零 Token</span>。
+        </div>
+        <div id="inspectorAgents"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>防死循环设置</h3>
+        </div>
+        <div class="meta-small" style="display:flex;justify-content:space-between;align-items:center;">
+          <span>Agent 连续接力最大跳数</span>
+          <select id="maxHopsSelect" onchange="updateRoomHops(this.value)" style="padding:3px 7px;border-radius:8px;border:1px solid var(--border-strong);">
+            <option value="2">2</option>
+            <option value="4" selected>4</option>
+            <option value="6">6</option>
+            <option value="8">8</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Register My Agent Bot Modal -->
+  <div id="agentModal" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="agentModalTitle">在本群注册我的 Agent Bot</h3>
+      <div id="agentFormWrap">
+        <div class="field">
+          <label>归属用户（当前身份）</label>
+          <input id="agOwnerDisplay" disabled />
+        </div>
+        <div class="field">
+          <label>Bot 名称（群里 @ 时直接使用此名称，不可重名）</label>
+          <input id="agName" placeholder="例如：我的Claude、代码审查助手" />
+        </div>
+        <div class="field">
+          <label>选择头像（内置卡通机器人 / 卡通动物）</label>
+          <div id="agAvatarPicker" class="avatar-picker-groups"></div>
+        </div>
+        <div class="field">
+          <label>职责分工</label>
+          <input id="agDesc" placeholder="负责写代码、排查 Bug 与架构评审" />
+        </div>
+        <div class="field">
+          <label>唤醒策略</label>
+          <select id="agMode">
+            <option value="mention">仅被 @ 提及时唤醒（推荐，最省 Token）</option>
+            <option value="human_only">响应本群所有人类消息</option>
+            <option value="all">监听本群全部消息</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button class="pill-btn" style="padding:8px 16px;" onclick="closeModals()">取消</button>
+          <button class="btn-black" onclick="createAgent()">注册到本群并生成接入命令</button>
+        </div>
+      </div>
+
+      <div id="agentResultWrap" style="display:none;">
+        <p id="agentResultHint" style="font-size:13px;color:var(--green);font-weight:600;margin-top:0;">注册成功！选择你要接入的工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）：</p>
+        <div id="toolTabs" class="tool-tabs"></div>
+        <div id="cmdDisplay" class="code-box"></div>
+        <div class="modal-actions">
+          <button class="pill-btn" style="padding:8px 14px;" onclick="copyGeneratedCmd()">复制命令</button>
+          <button class="btn-black" onclick="closeModals()">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Invite Existing Humans / Agents -->
+  <div id="inviteMembersModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>邀请用户或其他 Agent 加入本群</h3>
+      <p class="meta-small" style="margin-top:0;">勾选要拉入当前群组的成员：</p>
+      <div id="inviteCandidates"></div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-top:10px;cursor:pointer;">
+        <input type="checkbox" id="bringOwnedAgentsChk" checked />
+        <span>拉入人类用户时，同时把他名下的 Agent Bots 一起带进本群</span>
+      </label>
+      <div class="modal-actions">
+        <button class="pill-btn" style="padding:8px 16px;" onclick="closeModals()">取消</button>
+        <button class="btn-black" onclick="submitInviteMembers()">确认加入本群</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Join Room via Invite Code -->
+  <div id="joinModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>通过邀请码加入群组</h3>
+      <div class="field">
+        <label>群组邀请码（如 JOIN-GEN01）</label>
+        <input id="joinCodeInput" placeholder="输入邀请码" />
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+        <input type="checkbox" id="joinBringAgentsChk" checked />
+        <span>携带我名下的所有 Agent Bot 一起加入该群</span>
+      </label>
+      <div class="modal-actions">
+        <button class="pill-btn" style="padding:8px 16px;" onclick="closeModals()">取消</button>
+        <button class="btn-black" onclick="submitJoinByCode()">立即加入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Room Modal -->
+  <div id="roomModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>新建群聊频道</h3>
+      <div class="field">
+        <label>频道名称</label>
+        <input id="rmName" placeholder="例如：游戏引擎优化讨论" />
+      </div>
+      <div class="field">
+        <label>简介</label>
+        <input id="rmDesc" placeholder="频道用途说明" />
+      </div>
+      <div class="modal-actions">
+        <button class="pill-btn" style="padding:8px 16px;" onclick="closeModals()">取消</button>
+        <button class="btn-black" onclick="createRoom()">创建并带上我的 Agents</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let state = {
+      rooms: [],
+      participants: [],
+      currentRoomId: 'general',
+      currentSenderId: localStorage.getItem('agenthub_user_id') || 'user-owner',
+      messagesByRoom: {},
+      unreadMentions: {},
+      ws: null,
+      mentionCandidates: [],
+      mentionActiveIndex: 0,
+      generatedCmds: {},
+      selectedToolKey: 'claude',
+      selectedAvatar: 'robot-blue',
+    };
+
+    function getCurrentRoom() {
+      return state.rooms.find(r => r.id === state.currentRoomId);
+    }
+
+    function getCurrentUser() {
+      return state.participants.find(p => p.id === state.currentSenderId)
+        || state.participants.find(p => p.kind === 'human');
+    }
+
+    function getRoomMembers(roomId) {
+      const room = state.rooms.find(r => r.id === roomId);
+      if (!room || !room.member_ids) return state.participants;
+      const set = new Set(room.member_ids);
+      return state.participants.filter(p => set.has(p.id));
+    }
+
+    // ---------- Built-in Bot Avatars (10 cartoon robots + 10 cartoon animals) ----------
+    const BOT_AVATARS = [
+      // 卡通机器人
+      { id: 'robot-blue', name: '经典蓝', group: 'robot', body: `
+        <rect x="13" y="18" width="38" height="32" rx="9" fill="#60a5fa"/>
+        <rect x="18" y="24" width="28" height="16" rx="8" fill="#0f172a"/>
+        <circle cx="26" cy="32" r="4" fill="#7dd3fc"/><circle cx="38" cy="32" r="4" fill="#7dd3fc"/>
+        <circle cx="26" cy="32" r="1.6" fill="#0f172a"/><circle cx="38" cy="32" r="1.6" fill="#0f172a"/>
+        <path d="M25 44h14" stroke="#1e3a8a" stroke-width="3" stroke-linecap="round"/>
+        <path d="M32 18V9" stroke="#94a3b8" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="32" cy="8" r="4" fill="#f87171"/>` },
+      { id: 'robot-orange', name: '元气橙', group: 'robot', body: `
+        <rect x="14" y="16" width="36" height="34" rx="8" fill="#fb923c"/>
+        <rect x="20" y="24" width="24" height="14" rx="7" fill="#fff7ed"/>
+        <circle cx="27" cy="31" r="3.5" fill="#0f172a"/><circle cx="37" cy="31" r="3.5" fill="#0f172a"/>
+        <circle cx="28" cy="30" r="1.2" fill="#fff"/><circle cx="38" cy="30" r="1.2" fill="#fff"/>
+        <path d="M26 44q6 5 12 0" stroke="#9a3412" stroke-width="3" fill="none" stroke-linecap="round"/>
+        <circle cx="20" cy="12" r="3" fill="#fcd34d"/><circle cx="44" cy="12" r="3" fill="#fcd34d"/>` },
+      { id: 'robot-green', name: '薄荷绿', group: 'robot', body: `
+        <rect x="12" y="20" width="40" height="30" rx="12" fill="#34d399"/>
+        <rect x="19" y="27" width="26" height="14" rx="7" fill="#064e3b"/>
+        <circle cx="27" cy="34" r="3.8" fill="#a7f3d0"/><circle cx="37" cy="34" r="3.8" fill="#a7f3d0"/>
+        <circle cx="27" cy="34" r="1.5" fill="#064e3b"/><circle cx="37" cy="34" r="1.5" fill="#064e3b"/>
+        <path d="M28 46h8" stroke="#065f46" stroke-width="3" stroke-linecap="round"/>
+        <path d="M32 20v-7" stroke="#6ee7b7" stroke-width="3" stroke-linecap="round"/><circle cx="32" cy="11" r="3.5" fill="#fbbf24"/>` },
+      { id: 'robot-pink', name: '樱花粉', group: 'robot', body: `
+        <rect x="15" y="18" width="34" height="32" rx="14" fill="#f472b6"/>
+        <path d="M20 30q12-8 24 0" stroke="#9d174d" stroke-width="2" fill="none"/>
+        <circle cx="26" cy="34" r="4" fill="#fff"/><circle cx="38" cy="34" r="4" fill="#fff"/>
+        <circle cx="27" cy="35" r="2" fill="#831843"/><circle cx="39" cy="35" r="2" fill="#831843"/>
+        <path d="M29 44q3 3 6 0" stroke="#9d174d" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+        <path d="M32 18v-6" stroke="#f9a8d4" stroke-width="3" stroke-linecap="round"/><circle cx="32" cy="10" r="3" fill="#fff"/>` },
+      { id: 'robot-purple', name: '幻紫', group: 'robot', body: `
+        <rect x="13" y="17" width="38" height="33" rx="7" fill="#a78bfa"/>
+        <rect x="17" y="21" width="30" height="18" rx="4" fill="#2e1065"/>
+        <rect x="21" y="26" width="9" height="8" rx="2" fill="#c4b5fd"/><rect x="34" y="26" width="9" height="8" rx="2" fill="#c4b5fd"/>
+        <rect x="24" y="28" width="3" height="4" fill="#2e1065"/><rect x="37" y="28" width="3" height="4" fill="#2e1065"/>
+        <path d="M26 46h12" stroke="#5b21b6" stroke-width="3" stroke-linecap="round"/>
+        <path d="M32 17v-8" stroke="#c4b5fd" stroke-width="3"/><circle cx="32" cy="8" r="3.5" fill="#f472b6"/>` },
+      { id: 'robot-round', name: '圆滚滚', group: 'robot', body: `
+        <circle cx="32" cy="34" r="20" fill="#38bdf8"/>
+        <circle cx="32" cy="34" r="15" fill="#e0f2fe"/>
+        <circle cx="26" cy="32" r="4" fill="#0369a1"/><circle cx="38" cy="32" r="4" fill="#0369a1"/>
+        <circle cx="27" cy="31" r="1.4" fill="#fff"/><circle cx="39" cy="31" r="1.4" fill="#fff"/>
+        <path d="M27 41q5 4 10 0" stroke="#0369a1" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+        <path d="M32 14V8" stroke="#7dd3fc" stroke-width="3" stroke-linecap="round"/><circle cx="32" cy="7" r="3.5" fill="#fb7185"/>` },
+      { id: 'robot-visor', name: '面罩侠', group: 'robot', body: `
+        <rect x="12" y="18" width="40" height="32" rx="10" fill="#475569"/>
+        <rect x="17" y="25" width="30" height="13" rx="6.5" fill="#0f172a"/>
+        <rect x="20" y="28" width="24" height="7" rx="3.5" fill="#22d3ee"/>
+        <path d="M23 31.5h5M36 31.5h5" stroke="#083344" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M26 46h12" stroke="#1e293b" stroke-width="3" stroke-linecap="round"/>
+        <rect x="28" y="11" width="8" height="7" rx="2" fill="#94a3b8"/>` },
+      { id: 'robot-cube', name: '方块头', group: 'robot', body: `
+        <rect x="14" y="14" width="36" height="36" rx="6" fill="#facc15"/>
+        <rect x="20" y="23" width="24" height="14" rx="3" fill="#422006"/>
+        <circle cx="27" cy="30" r="3.5" fill="#fde68a"/><circle cx="37" cy="30" r="3.5" fill="#fde68a"/>
+        <circle cx="27" cy="30" r="1.4" fill="#422006"/><circle cx="37" cy="30" r="1.4" fill="#422006"/>
+        <path d="M27 44l5 3 5-3" stroke="#854d0e" stroke-width="2.5" fill="none" stroke-linejoin="round"/>
+        <rect x="22" y="8" width="6" height="6" rx="2" fill="#a3a3a3"/><rect x="36" y="8" width="6" height="6" rx="2" fill="#a3a3a3"/>` },
+      { id: 'robot-teal', name: '青柠', group: 'robot', body: `
+        <rect x="14" y="20" width="36" height="30" rx="9" fill="#2dd4bf"/>
+        <circle cx="26" cy="34" r="4.5" fill="#fff"/><circle cx="38" cy="34" r="4.5" fill="#fff"/>
+        <circle cx="27" cy="35" r="2" fill="#0f766e"/><circle cx="39" cy="35" r="2" fill="#0f766e"/>
+        <path d="M28 45q4 3 8 0" stroke="#115e59" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+        <path d="M32 20v-8" stroke="#5eead4" stroke-width="3"/><circle cx="32" cy="10" r="4" fill="#fb923c"/>` },
+      { id: 'robot-red', name: '小红', group: 'robot', body: `
+        <rect x="13" y="17" width="38" height="33" rx="11" fill="#f87171"/>
+        <rect x="19" y="25" width="26" height="14" rx="7" fill="#450a0a"/>
+        <path d="M23 32h6M35 32h6" stroke="#fecaca" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="26" cy="32" r="2" fill="#fff"/><circle cx="38" cy="32" r="2" fill="#fff"/>
+        <path d="M28 45h8" stroke="#7f1d1d" stroke-width="3" stroke-linecap="round"/>
+        <path d="M25 17l-4-7M39 17l4-7" stroke="#fca5a5" stroke-width="3" stroke-linecap="round"/>` },
+      // 卡通动物
+      { id: 'animal-cat', name: '橘猫', group: 'animal', body: `
+        <path d="M16 26l-2-14 12 8M48 26l2-14-12 8" fill="#fb923c"/>
+        <circle cx="32" cy="35" r="19" fill="#fb923c"/>
+        <ellipse cx="26" cy="34" rx="3.5" ry="4.5" fill="#fff"/><ellipse cx="38" cy="34" rx="3.5" ry="4.5" fill="#fff"/>
+        <ellipse cx="26" cy="34" rx="1.6" ry="2.8" fill="#1f2937"/><ellipse cx="38" cy="34" rx="1.6" ry="2.8" fill="#1f2937"/>
+        <path d="M29 41q3 3 6 0" stroke="#7c2d12" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+        <path d="M20 39l-8-2M20 42l-8 2M44 39l8-2M44 42l8 2" stroke="#fb923c" stroke-width="2" stroke-linecap="round"/>` },
+      { id: 'animal-dog', name: '小狗', group: 'animal', body: `
+        <ellipse cx="17" cy="32" rx="8" ry="14" fill="#a16207" transform="rotate(-15 17 32)"/>
+        <ellipse cx="47" cy="32" rx="8" ry="14" fill="#a16207" transform="rotate(15 47 32)"/>
+        <circle cx="32" cy="34" r="18" fill="#d97706"/>
+        <ellipse cx="32" cy="42" rx="9" ry="7" fill="#fde68a"/>
+        <circle cx="26" cy="32" r="3" fill="#1f2937"/><circle cx="38" cy="32" r="3" fill="#1f2937"/>
+        <circle cx="27" cy="31" r="1" fill="#fff"/><circle cx="39" cy="31" r="1" fill="#fff"/>
+        <ellipse cx="32" cy="39" rx="3" ry="2.2" fill="#1f2937"/>
+        <path d="M32 41v3M28 46q4 3 8 0" stroke="#78350f" stroke-width="2" fill="none" stroke-linecap="round"/>` },
+      { id: 'animal-fox', name: '小狐狸', group: 'animal', body: `
+        <path d="M14 20l6 16-8-2zM50 20l-6 16 8-2z" fill="#ea580c"/>
+        <path d="M32 16c12 0 20 9 20 20 0 12-9 18-20 18s-20-6-20-18c0-11 8-20 20-20z" fill="#f97316"/>
+        <path d="M32 30c-7 0-12 5-13 11 4 6 9 9 13 9s9-3 13-9c-1-6-6-11-13-11z" fill="#fff7ed"/>
+        <circle cx="25" cy="32" r="2.6" fill="#1f2937"/><circle cx="39" cy="32" r="2.6" fill="#1f2937"/>
+        <ellipse cx="32" cy="43" rx="3" ry="2.3" fill="#1f2937"/>` },
+      { id: 'animal-panda', name: '熊猫', group: 'animal', body: `
+        <circle cx="15" cy="19" r="9" fill="#1f2937"/><circle cx="49" cy="19" r="9" fill="#1f2937"/>
+        <circle cx="32" cy="35" r="19" fill="#fff"/>
+        <ellipse cx="24" cy="31" rx="6" ry="7" fill="#1f2937" transform="rotate(-15 24 31)"/>
+        <ellipse cx="40" cy="31" rx="6" ry="7" fill="#1f2937" transform="rotate(15 40 31)"/>
+        <circle cx="24" cy="31" r="2.6" fill="#fff"/><circle cx="40" cy="31" r="2.6" fill="#fff"/>
+        <circle cx="24" cy="31" r="1.3" fill="#111"/><circle cx="40" cy="31" r="1.3" fill="#111"/>
+        <ellipse cx="32" cy="42" rx="3" ry="2.3" fill="#111"/>` },
+      { id: 'animal-bear', name: '小熊', group: 'animal', body: `
+        <circle cx="16" cy="20" r="9" fill="#92400e"/><circle cx="48" cy="20" r="9" fill="#92400e"/>
+        <circle cx="32" cy="35" r="19" fill="#b45309"/>
+        <circle cx="32" cy="42" r="9" fill="#fde68a"/>
+        <circle cx="25" cy="32" r="2.6" fill="#1f2937"/><circle cx="39" cy="32" r="2.6" fill="#1f2937"/>
+        <ellipse cx="32" cy="39" rx="3.4" ry="2.6" fill="#1f2937"/>
+        <path d="M32 42v3M29 47q3 2 6 0" stroke="#78350f" stroke-width="2" fill="none" stroke-linecap="round"/>` },
+      { id: 'animal-bunny', name: '兔子', group: 'animal', body: `
+        <ellipse cx="23" cy="15" rx="6" ry="14" fill="#fff" stroke="#e5e7eb" stroke-width="1.5" transform="rotate(-8 23 15)"/>
+        <ellipse cx="41" cy="15" rx="6" ry="14" fill="#fff" stroke="#e5e7eb" stroke-width="1.5" transform="rotate(8 41 15)"/>
+        <ellipse cx="23" cy="15" rx="2.6" ry="9" fill="#fbcfe8"/><ellipse cx="41" cy="15" rx="2.6" ry="9" fill="#fbcfe8"/>
+        <circle cx="32" cy="38" r="17" fill="#fff" stroke="#e5e7eb" stroke-width="1.5"/>
+        <circle cx="26" cy="36" r="2.6" fill="#1f2937"/><circle cx="38" cy="36" r="2.6" fill="#1f2937"/>
+        <path d="M29 43l3 2 3-2" stroke="#db2777" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="32" cy="42" r="2" fill="#f472b6"/>` },
+      { id: 'animal-owl', name: '猫头鹰', group: 'animal', body: `
+        <path d="M16 22l4-10 8 7M48 22l-4-10-8 7" fill="#7c3aed"/>
+        <ellipse cx="32" cy="36" rx="20" ry="18" fill="#8b5cf6"/>
+        <ellipse cx="32" cy="41" rx="12" ry="11" fill="#ede9fe"/>
+        <circle cx="24" cy="33" r="7" fill="#fff"/><circle cx="40" cy="33" r="7" fill="#fff"/>
+        <circle cx="24" cy="33" r="3.2" fill="#1f2937"/><circle cx="40" cy="33" r="3.2" fill="#1f2937"/>
+        <circle cx="25" cy="32" r="1" fill="#fff"/><circle cx="41" cy="32" r="1" fill="#fff"/>
+        <path d="M32 37l-3 4h6z" fill="#f59e0b"/>` },
+      { id: 'animal-penguin', name: '企鹅', group: 'animal', body: `
+        <ellipse cx="32" cy="36" rx="18" ry="21" fill="#1f2937"/>
+        <ellipse cx="32" cy="39" rx="12" ry="16" fill="#fff"/>
+        <circle cx="26" cy="30" r="3.4" fill="#fff"/><circle cx="38" cy="30" r="3.4" fill="#fff"/>
+        <circle cx="26" cy="30" r="1.6" fill="#111"/><circle cx="38" cy="30" r="1.6" fill="#111"/>
+        <path d="M32 34l-4 4h8z" fill="#fbbf24"/>
+        <path d="M18 46q-6 4-10 0M46 46q6 4 10 0" stroke="#1f2937" stroke-width="3" fill="none" stroke-linecap="round"/>` },
+      { id: 'animal-frog', name: '青蛙', group: 'animal', body: `
+        <circle cx="18" cy="22" r="8" fill="#4ade80"/><circle cx="46" cy="22" r="8" fill="#4ade80"/>
+        <circle cx="18" cy="22" r="3.5" fill="#fff"/><circle cx="46" cy="22" r="3.5" fill="#fff"/>
+        <circle cx="18" cy="22" r="1.7" fill="#14532d"/><circle cx="46" cy="22" r="1.7" fill="#14532d"/>
+        <ellipse cx="32" cy="38" rx="19" ry="16" fill="#22c55e"/>
+        <path d="M22 36q4-5 8 0M34 36q4-5 8 0" stroke="#14532d" stroke-width="2" fill="none"/>
+        <circle cx="26" cy="37" r="2.6" fill="#fff"/><circle cx="38" cy="37" r="2.6" fill="#fff"/>
+        <circle cx="26" cy="37" r="1.3" fill="#14532d"/><circle cx="38" cy="37" r="1.3" fill="#14532d"/>
+        <path d="M24 45q8 6 16 0" stroke="#14532d" stroke-width="2.5" fill="none" stroke-linecap="round"/>` },
+      { id: 'animal-lion', name: '狮子', group: 'animal', body: `
+        <circle cx="32" cy="34" r="22" fill="#f59e0b"/>
+        <circle cx="32" cy="34" r="17" fill="#fbbf24"/>
+        <circle cx="32" cy="40" r="10" fill="#fde68a"/>
+        <circle cx="25" cy="31" r="2.8" fill="#78350f"/><circle cx="39" cy="31" r="2.8" fill="#78350f"/>
+        <ellipse cx="32" cy="37" rx="3.2" ry="2.4" fill="#78350f"/>
+        <path d="M32 39v3M28 44q4 3 8 0" stroke="#78350f" stroke-width="2" fill="none" stroke-linecap="round"/>` },
+    ];
+    const BOT_AVATAR_MAP = Object.fromEntries(BOT_AVATARS.map(a => [a.id, a]));
+
+    function avatarSvg(id) {
+      const a = BOT_AVATAR_MAP[id];
+      return a ? `<svg width="100%" height="100%" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">${a.body}</svg>` : '';
+    }
+
+    // 优先使用 Bot 选定的内置头像；老数据回退到按名称匹配的默认图标
+    function avatarSvgFor(participant, kind, label) {
+      const id = participant && participant.avatar;
+      if (id && BOT_AVATAR_MAP[id]) return avatarSvg(id);
+      return mascotSvg(label || (participant ? participant.handle : ''), kind);
+    }
+
+    function mascotSvg(handle, kind) {
+      const h = (handle || '').toLowerCase();
+      if (kind === 'human') {
+        return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="8" r="4" fill="#14161a"/>
+          <path d="M5 20c0-3.8 3.1-6 7-6s7 2.2 7 6" stroke="#14161a" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>`;
+      }
+      if (h.includes('claude') || h.includes('architect')) {
+        return `<svg width="24" height="24" viewBox="0 0 24 24">
+          <rect x="4" y="6" width="16" height="10" rx="2" fill="#e07a5f"/>
+          <rect x="6" y="16" width="2.5" height="3.5" fill="#e07a5f"/>
+          <rect x="10.8" y="16" width="2.5" height="3.5" fill="#e07a5f"/>
+          <rect x="15.5" y="16" width="2.5" height="3.5" fill="#e07a5f"/>
+          <rect x="8" y="9.5" width="2" height="2.4" fill="#111"/>
+          <rect x="14" y="9.5" width="2" height="2.4" fill="#111"/>
+        </svg>`;
+      }
+      if (h.includes('review') || h.includes('gpt') || h.includes('codex')) {
+        return `<svg width="24" height="24" viewBox="0 0 24 24">
+          <path d="M12 3L21 20H3L12 3Z" fill="#facc15" stroke="#eab308" stroke-width="1.2" stroke-linejoin="round"/>
+          <circle cx="9.6" cy="13" r="2.1" fill="#fff" stroke="#111" stroke-width="1.2"/>
+          <circle cx="14.4" cy="13" r="2.1" fill="#fff" stroke="#111" stroke-width="1.2"/>
+          <circle cx="9.6" cy="13" r="0.8" fill="#111"/>
+          <circle cx="14.4" cy="13" r="0.8" fill="#111"/>
+          <path d="M9.5 17.5L12 16.5L14.5 17.5V19L12 18L9.5 19Z" fill="#111"/>
+        </svg>`;
+      }
+      if (h.includes('agy') || h.includes('antigravity')) {
+        return `<svg width="24" height="24" viewBox="0 0 24 24">
+          <rect x="4" y="4" width="16" height="16" rx="6" fill="#8b5cf6"/>
+          <circle cx="9.5" cy="11.5" r="2" fill="#fff"/>
+          <circle cx="14.5" cy="11.5" r="2" fill="#fff"/>
+          <circle cx="9.8" cy="11.5" r="0.9" fill="#111"/>
+          <circle cx="14.8" cy="11.5" r="0.9" fill="#111"/>
+          <path d="M9.5 15.8c1.4 1.1 3.6 1.1 5 0" stroke="#fff" stroke-width="1.6" stroke-linecap="round" fill="none"/>
+        </svg>`;
+      }
+      if (h.includes('omp') || h.includes('pi')) {
+        return `<svg width="24" height="24" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" fill="#10b981"/>
+          <circle cx="9.3" cy="11" r="1.9" fill="#fff"/>
+          <circle cx="14.7" cy="11" r="1.9" fill="#fff"/>
+          <circle cx="9.5" cy="11" r="0.9" fill="#111"/>
+          <circle cx="14.9" cy="11" r="0.9" fill="#111"/>
+          <rect x="9.5" y="15" width="5" height="1.8" rx="0.9" fill="#fff"/>
+        </svg>`;
+      }
+      if (h.includes('codebuddy') || h.includes('buddy') || h.includes('cbc')) {
+        return `<svg width="24" height="24" viewBox="0 0 24 24">
+          <rect x="3.5" y="5" width="17" height="14" rx="7" fill="#06b6d4"/>
+          <circle cx="9.5" cy="11.8" r="1.9" fill="#fff"/>
+          <circle cx="14.5" cy="11.8" r="1.9" fill="#fff"/>
+          <circle cx="9.5" cy="11.8" r="0.9" fill="#111"/>
+          <circle cx="14.5" cy="11.8" r="0.9" fill="#111"/>
+        </svg>`;
+      }
+      if (h.includes('gemini') || h.includes('mimo') || h.includes('mcode')) {
+        return `<svg width="24" height="24" viewBox="0 0 24 24">
+          <path d="M12 3c2 0 3.2 1.2 4 2.2 1.6-.2 3.2.8 3.6 2.4 1.2 1 1.6 2.8.8 4.4.8 1.6.4 3.4-.8 4.4-.4 1.6-2 2.6-3.6 2.4-.8 1-2 2.2-4 2.2s-3.2-1.2-4-2.2c-1.6.2-3.2-.8-3.6-2.4-1.2-1-1.6-2.8-.8-4.4-.8-1.6-.4-3.4.8-4.4.4-1.6 2-2.6 3.6-2.4.8-1 2-2.2 4-2.2z" fill="#60a5fa"/>
+          <circle cx="9.8" cy="11.5" r="1.8" fill="#fff"/>
+          <circle cx="14.2" cy="11.5" r="1.8" fill="#fff"/>
+          <circle cx="10.2" cy="11.5" r="0.9" fill="#111"/>
+          <circle cx="14.6" cy="11.5" r="0.9" fill="#111"/>
+        </svg>`;
+      }
+      return `<svg width="24" height="24" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" fill="#18181b"/>
+        <rect x="8.5" y="9.5" width="2.2" height="5" rx="1.1" fill="#fff"/>
+        <rect x="13.3" y="9.5" width="2.2" height="5" rx="1.1" fill="#fff"/>
+      </svg>`;
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function escapeRegex(s) {
+      return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function formatContent(str) {
+      let html = escapeHtml(str);
+      const sorted = [...state.participants].sort((a, b) => (b.display_name || '').length - (a.display_name || '').length);
+      const tokens = [];
+      const seen = new Set();
+      for (const p of sorted) {
+        for (const key of [p.display_name, p.handle]) {
+          if (!key) continue;
+          const low = key.toLowerCase();
+          if (seen.has(low)) continue;
+          seen.add(low);
+          tokens.push({ text: escapeHtml(key), kind: p.kind });
+        }
+      }
+      tokens.push({ text: 'all', kind: 'human' }, { text: 'everyone', kind: 'human' });
+      const pattern = tokens.map(t => escapeRegex(t.text)).join('|');
+      if (!pattern) return html;
+      const kindMap = new Map(tokens.map(t => [t.text.toLowerCase(), t.kind]));
+      return html.replace(new RegExp(`@(${pattern})`, 'gi'), (m, name) => {
+        const cls = kindMap.get(name.toLowerCase()) === 'human' ? 'mention human-mention' : 'mention';
+        return `<span class="${cls}">@${name}</span>`;
+      });
+    }
+
+    function fmtTime(ts) {
+      return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    // ---------- Browser Desktop Notification + Chime + Toast ----------
+
+    function updateNotifyBtn() {
+      const btn = document.getElementById('notifyBtn');
+      if (!('Notification' in window)) {
+        btn.textContent = '🔕 浏览器不支持通知';
+        return;
+      }
+      if (Notification.permission === 'granted') {
+        btn.textContent = '🔔 @通知已开启';
+        btn.classList.add('active-notify');
+      } else if (Notification.permission === 'denied') {
+        btn.textContent = '🔕 通知已被拦截';
+        btn.classList.remove('active-notify');
+      } else {
+        btn.textContent = '🔔 开启 @通知';
+        btn.classList.remove('active-notify');
+      }
+    }
+
+    async function enableBrowserNotifications() {
+      if (!('Notification' in window)) return alert('当前浏览器不支持 Web Notification API');
+      const perm = await Notification.requestPermission();
+      updateNotifyBtn();
+      if (perm === 'granted') {
+        new Notification('AgentHub 桌面通知已就绪', {
+          body: '当群里有用户或 AI Agent @你 时，会立刻弹出提醒。',
+        });
+      }
+    }
+
+    function playMentionChime() {
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(1174.66, ctx.currentTime + 0.12);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.26);
+      } catch (_) {}
+    }
+
+    function showToast(title, body, roomId) {
+      const stack = document.getElementById('toastStack');
+      const div = document.createElement('div');
+      div.className = 'toast';
+      div.innerHTML = `<div class="toast-title">${escapeHtml(title)}</div><div class="toast-body">${escapeHtml(body)}</div>`;
+      div.onclick = () => {
+        if (roomId) selectRoom(roomId);
+        div.remove();
+      };
+      stack.appendChild(div);
+      setTimeout(() => div.remove(), 6000);
+    }
+
+    function notifyIfMentioned(event) {
+      const me = getCurrentUser();
+      if (!me) return;
+      const msg = event.message;
+      if (msg.sender_id === me.id) return;
+
+      const mentionedIds = event.mentioned_human_ids || [];
+      const mentions = (msg.mentions || []).map(x => x.toLowerCase());
+      const isMentioned =
+        mentionedIds.includes(me.id) ||
+        mentions.includes((me.display_name || '').toLowerCase()) ||
+        mentions.includes(me.handle.toLowerCase()) ||
+        mentions.includes('all') ||
+        mentions.includes('everyone');
+
+      if (!isMentioned) return;
+
+      const roomName = event.room_name || (state.rooms.find(r => r.id === msg.room_id)?.name) || msg.room_id;
+      const title = `「#${roomName}」${msg.sender_name} @了你`;
+      const body = msg.content.slice(0, 120);
+
+      playMentionChime();
+      showToast(title, body, msg.room_id);
+
+      if (msg.room_id !== state.currentRoomId) {
+        state.unreadMentions[msg.room_id] = (state.unreadMentions[msg.room_id] || 0) + 1;
+        renderSidebar();
+      }
+
+      if ('Notification' in window && Notification.permission === 'granted') {
+        const n = new Notification(title, { body, tag: `mention-${msg.id}` });
+        n.onclick = () => {
+          window.focus();
+          selectRoom(msg.room_id);
+          n.close();
+        };
+      }
+    }
+
+    // ---------- Bootstrap & WebSocket ----------
+
+    async function bootstrap() {
+      updateNotifyBtn();
+      try {
+        const res = await fetch('/api/bootstrap');
+        const data = await res.json();
+        state.rooms = data.rooms;
+        state.participants = data.participants;
+        if (!state.participants.find(p => p.id === state.currentSenderId)) {
+          const firstHuman = state.participants.find(p => p.kind === 'human');
+          if (firstHuman) state.currentSenderId = firstHuman.id;
+        }
+        if (state.rooms.length && !state.rooms.find(r => r.id === state.currentRoomId)) {
+          state.currentRoomId = state.rooms[0].id;
+        }
+        renderAll();
+        await loadRoomMessages(state.currentRoomId);
+        connectWS();
+      } catch (err) {
+        showToast('无法连接服务端', '请确认 AgentHub Server 已启动并通过 http://127.0.0.1:8765 访问', null);
+      }
+    }
+
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws/user`);
+      state.ws = ws;
+      ws.onopen = () => {
+        const el = document.getElementById('wsState');
+        el.textContent = '实时在线';
+        el.classList.remove('offline');
+      };
+      ws.onclose = () => {
+        const el = document.getElementById('wsState');
+        el.textContent = '重连中';
+        el.classList.add('offline');
+        setTimeout(connectWS, 2000);
+      };
+      ws.onmessage = (ev) => {
+        const event = JSON.parse(ev.data);
+        if (event.type === 'presence.snapshot') {
+          state.participants = event.participants;
+          renderAll();
+        } else if (event.type === 'rooms.snapshot') {
+          state.rooms = event.rooms;
+          renderAll();
+        } else if (event.type === 'message.created') {
+          const msg = event.message;
+          const list = state.messagesByRoom[msg.room_id] || [];
+          if (!list.some(m => m.id === msg.id)) {
+            list.push(msg);
+            state.messagesByRoom[msg.room_id] = list;
+          }
+          notifyIfMentioned(event);
+          if (msg.room_id === state.currentRoomId) renderMessages();
+        }
+      };
+    }
+
+    async function loadRoomMessages(roomId) {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`);
+      const data = await res.json();
+      state.messagesByRoom[roomId] = data.messages;
+      renderRoomHeader();
+      renderMessages();
+    }
+
+    function selectRoom(roomId) {
+      state.currentRoomId = roomId;
+      delete state.unreadMentions[roomId];
+      renderAll();
+      loadRoomMessages(roomId);
+    }
+
+    function renderAll() {
+      renderRoomHeader();
+      renderSidebar();
+      renderInspector();
+      renderThinkingBar();
+    }
+
+    function renderRoomHeader() {
+      const room = getCurrentRoom();
+      if (!room) return;
+      const members = getRoomMembers(room.id);
+      const hCount = members.filter(m => m.kind === 'human').length;
+      const aCount = members.filter(m => m.kind === 'agent').length;
+      document.getElementById('roomTitle').textContent = `# ${room.name}`;
+      document.getElementById('roomDesc').textContent = `${room.description || ''} · ${hCount} 位用户 · ${aCount} 个 Agent`;
+      document.getElementById('inviteCodeBadge').innerHTML = `邀请码: <strong>${escapeHtml(room.invite_code || '-')}</strong>`;
+      document.getElementById('maxHopsSelect').value = String(room.max_agent_hops || 4);
+    }
+
+    function renderSidebar() {
+      document.getElementById('roomList').innerHTML = state.rooms.map(r => {
+        const unread = state.unreadMentions[r.id] || 0;
+        return `
+          <div class="room-item ${r.id === state.currentRoomId ? 'active' : ''}" onclick="selectRoom('${r.id}')">
+            <span class="room-hash">#</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.name)}</span>
+            ${unread > 0 ? `<span class="unread-badge">@${unread}</span>` : ''}
+          </div>
+        `;
+      }).join('');
+
+      const members = getRoomMembers(state.currentRoomId);
+
+      document.getElementById('quickMentions').innerHTML =
+        `<span class="chip" onclick="insertMention('all')">@all 全体</span>` +
+        members.map(m =>
+          `<span class="chip ${m.kind === 'human' ? 'human-chip' : ''}" data-name="${escapeHtml(m.display_name)}" onclick="insertMention(this.dataset.name)">@${escapeHtml(m.display_name)}</span>`
+        ).join('');
+
+      const humans = state.participants.filter(p => p.kind === 'human');
+      const sel = document.getElementById('senderSelect');
+      sel.innerHTML = humans.map(h =>
+        `<option value="${h.id}" ${h.id === state.currentSenderId ? 'selected' : ''}>${escapeHtml(h.display_name)} (@${escapeHtml(h.handle)})</option>`
+      ).join('');
+      sel.onchange = () => {
+        state.currentSenderId = sel.value;
+        localStorage.setItem('agenthub_user_id', sel.value);
+        renderMessages();
+      };
+    }
+
+    function renderInspector() {
+      const members = getRoomMembers(state.currentRoomId);
+      const humans = members.filter(m => m.kind === 'human');
+      const agents = members.filter(m => m.kind === 'agent');
+
+      document.getElementById('inspectorHumans').innerHTML = humans.length
+        ? humans.map(h => `
+            <div class="agent-row" style="display:flex;justify-content:space-between;align-items:center;">
+              <div style="display:flex;align-items:center;gap:8px;cursor:pointer;" data-name="${escapeHtml(h.display_name)}" onclick="insertMention(this.dataset.name)">
+                <div class="mascot-wrap" style="width:26px;height:26px;border-radius:8px;">${mascotSvg(h.handle, 'human')}</div>
+                <div>
+                  <strong>${escapeHtml(h.display_name)}</strong>
+                </div>
+              </div>
+              <button class="pill-btn" data-name="${escapeHtml(h.display_name)}" onclick="insertMention(this.dataset.name)">@TA</button>
+            </div>
+          `).join('')
+        : '<div class="meta-small">暂无人类成员</div>';
+
+      document.getElementById('inspectorAgents').innerHTML = agents.length
+        ? agents.map(a => `
+            <div class="agent-row">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <div style="display:flex;align-items:center;gap:7px;cursor:pointer;min-width:0;" data-name="${escapeHtml(a.display_name)}" onclick="insertMention(this.dataset.name)" title="点击 @${escapeHtml(a.display_name)}">
+                  <div class="mascot-wrap" style="width:26px;height:26px;border-radius:8px;">${avatarSvgFor(a, 'agent', a.display_name + ' ' + a.handle)}</div>
+                  <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.display_name)}</strong>
+                </div>
+                <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+                  <span style="color:${a.online ? 'var(--green)' : 'var(--muted)'};font-size:11px;font-weight:600;margin-right:2px;">
+                    ● ${a.status === 'thinking' ? '思考中' : (a.online ? '在线' : '离线')}
+                  </span>
+                  <button class="pill-btn" style="padding:2px 7px;font-size:11px;" onclick="showAgentCommand('${a.id}')">命令</button>
+                  <button class="pill-btn" style="padding:2px 7px;font-size:11px;color:var(--red);border-color:#fecaca;" data-id="${a.id}" data-name="${escapeHtml(a.display_name)}" onclick="deleteAgent(this.dataset.id, this.dataset.name)">删除</button>
+                </div>
+              </div>
+              <div class="meta-small" style="margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <span class="owner-tag">归属: ${escapeHtml(a.owner_name || '群主')}</span>
+              </div>
+              <select onchange="updateTriggerMode('${a.id}', this.value)">
+                <option value="mention" ${a.trigger_mode==='mention'?'selected':''}>唤醒策略：仅 @提及</option>
+                <option value="human_only" ${a.trigger_mode==='human_only'?'selected':''}>唤醒策略：仅人类消息</option>
+                <option value="all" ${a.trigger_mode==='all'?'selected':''}>唤醒策略：全部消息</option>
+              </select>
+            </div>
+          `).join('')
+        : '<div class="meta-small">本群还没有 Agent，点右上角「+ 注册 Bot」添加一个。</div>';
+    }
+
+    function renderThinkingBar() {
+      const members = getRoomMembers(state.currentRoomId);
+      const thinking = members.filter(
+        p => p.kind === 'agent' && p.status === 'thinking' && (!p.status_room_id || p.status_room_id === state.currentRoomId)
+      );
+      document.getElementById('thinkingBar').textContent = thinking.length
+        ? `● ${thinking.map(a => a.display_name).join('、')} 正在思考并核对上下文...`
+        : '';
+    }
+
+    function renderMessages() {
+      const container = document.getElementById('messages');
+      const msgs = state.messagesByRoom[state.currentRoomId] || [];
+      const me = getCurrentUser();
+      if (!msgs.length) {
+        container.innerHTML = `<div style="color:var(--muted);text-align:center;margin-top:65px;font-size:14px;">
+          <div style="font-size:19px;font-weight:700;color:var(--text);margin-bottom:8px;">欢迎来到当前群聊</div>
+          输入 <span class="marker">@</span> 可用方向键 ↑↓ 选择用户或 Agent，按 Enter 确认！
+        </div>`;
+        return;
+      }
+      container.innerHTML = msgs.map(m => {
+        const isMine = m.sender_id === state.currentSenderId;
+        const sender = state.participants.find(p => p.id === m.sender_id);
+        const mentions = (m.mentions || []).map(x => x.toLowerCase());
+        const mentionedMe = !isMine && me && (mentions.includes((me.display_name || '').toLowerCase()) || mentions.includes(me.handle.toLowerCase()) || mentions.includes('all'));
+        return `
+          <div class="msg ${m.sender_kind} ${isMine ? 'mine' : ''} ${mentionedMe ? 'mentioned-me' : ''}">
+            <div class="mascot-wrap">${avatarSvgFor(sender, m.sender_kind, (m.sender_name || '') + ' ' + (m.sender_handle || ''))}</div>
+            <div class="msg-bubble">
+              <div class="msg-meta">
+                <strong>${escapeHtml(m.sender_name)}</strong>
+                <span class="tag ${m.sender_kind}">${m.sender_kind === 'agent' ? 'Agent' : '用户'}</span>
+                ${m.agent_hop > 0 ? `<span class="tag hop">接力 #${m.agent_hop}</span>` : ''}
+                <span class="handle" style="margin-left:auto;">${fmtTime(m.created_at)}</span>
+              </div>
+              <div class="msg-text">${formatContent(m.content)}</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+      container.scrollTop = container.scrollHeight;
+    }
+
+    // ---------- Keyboard-Navigable @Autocomplete (↑ / ↓ / Enter / Tab / Esc) ----------
+
+    const msgInput = document.getElementById('msgInput');
+    const mentionPopup = document.getElementById('mentionPopup');
+
+    function renderMentionPopup() {
+      const list = state.mentionCandidates;
+      if (!list.length) {
+        mentionPopup.classList.remove('open');
+        return;
+      }
+      if (state.mentionActiveIndex >= list.length) state.mentionActiveIndex = 0;
+      if (state.mentionActiveIndex < 0) state.mentionActiveIndex = list.length - 1;
+
+      mentionPopup.innerHTML =
+        list.map((c, idx) => `
+          <div class="mention-option ${idx === state.mentionActiveIndex ? 'active' : ''}"
+               data-target="${escapeHtml(c.mention_target || c.display_name)}"
+               onmouseenter="state.mentionActiveIndex=${idx};renderMentionPopup();"
+               onmousedown="event.preventDefault();applyAutocomplete(this.dataset.target);">
+            <div class="mascot-wrap" style="width:26px;height:26px;border-radius:8px;background:#fff;">${avatarSvgFor(c, c.kind, (c.display_name || '') + ' ' + (c.handle || ''))}</div>
+            <div>
+              <div style="font-weight:600;">${escapeHtml(c.display_name)}</div>
+              <div class="meta-small">${c.kind === 'human' ? '用户（弹出通知）' : 'AI Agent'}</div>
+            </div>
+          </div>
+        `).join('') +
+        `<div class="mention-hint">↑↓ 选择 · Enter / Tab 确认 · Esc 取消</div>`;
+      mentionPopup.classList.add('open');
+
+      const activeEl = mentionPopup.querySelector('.mention-option.active');
+      if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+    }
+
+    function closeMentionPopup() {
+      state.mentionCandidates = [];
+      state.mentionActiveIndex = 0;
+      mentionPopup.classList.remove('open');
+    }
+
+    msgInput.addEventListener('input', () => {
+      const val = msgInput.value;
+      const match = val.match(/(?:^|\s)@([^\s@]*)$/);
+      if (!match) {
+        closeMentionPopup();
+        return;
+      }
+      const kw = match[1].toLowerCase();
+      const allOption = { handle: 'all', display_name: '全体成员', mention_target: 'all', kind: 'human' };
+      const members = getRoomMembers(state.currentRoomId);
+      const pool = [allOption, ...members];
+      state.mentionCandidates = pool.filter(
+        m => (m.display_name || '').toLowerCase().includes(kw) || (m.handle || '').toLowerCase().includes(kw)
+      );
+      state.mentionActiveIndex = 0;
+      renderMentionPopup();
+    });
+
+    function applyAutocomplete(targetName) {
+      msgInput.value = msgInput.value.replace(/@([^\s@]*)$/, `@${targetName} `);
+      closeMentionPopup();
+      msgInput.focus();
+    }
+
+    function insertMention(targetName) {
+      msgInput.value = (msgInput.value ? msgInput.value + ' ' : '') + `@${targetName} `;
+      closeMentionPopup();
+      msgInput.focus();
+    }
+
+    async function sendMessage() {
+      const content = msgInput.value.trim();
+      if (!content) return;
+      closeMentionPopup();
+
+      // Primary path: WebSocket
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({
+          type: 'message.send',
+          room_id: state.currentRoomId,
+          sender_id: state.currentSenderId,
+          content,
+        }));
+        msgInput.value = '';
+        return;
+      }
+
+      // Fallback path: HTTP POST so message never silently drops when WS is reconnecting
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sender_id: state.currentSenderId, content }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showToast('发送失败', err.error || `HTTP ${res.status}`, null);
+          return;
+        }
+        const data = await res.json();
+        const list = state.messagesByRoom[state.currentRoomId] || [];
+        if (!list.some(m => m.id === data.message.id)) {
+          list.push(data.message);
+          state.messagesByRoom[state.currentRoomId] = list;
+          renderMessages();
+        }
+        msgInput.value = '';
+      } catch (err) {
+        showToast('发送失败', '无法连接到 AgentHub 服务端，请检查服务是否正常运行。', null);
+      }
+    }
+
+    msgInput.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+
+      const popupOpen = mentionPopup.classList.contains('open') && state.mentionCandidates.length > 0;
+      if (popupOpen) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.mentionActiveIndex = (state.mentionActiveIndex + 1) % state.mentionCandidates.length;
+          renderMentionPopup();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.mentionActiveIndex = (state.mentionActiveIndex - 1 + state.mentionCandidates.length) % state.mentionCandidates.length;
+          renderMentionPopup();
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const chosen = state.mentionCandidates[state.mentionActiveIndex];
+          if (chosen) applyAutocomplete(chosen.mention_target || chosen.display_name);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeMentionPopup();
+          return;
+        }
+      }
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    // ---------- Actions & Modals ----------
+
+    async function copyInviteCode() {
+      const room = getCurrentRoom();
+      if (!room || !room.invite_code) return;
+      try {
+        await navigator.clipboard.writeText(room.invite_code);
+        showToast('已复制群组邀请码', `把 ${room.invite_code} 发给朋友，TA 可带自己的 Agent 一起加入「${room.name}」`, room.id);
+      } catch (_) {
+        prompt('复制邀请码：', room.invite_code);
+      }
+    }
+
+    async function updateTriggerMode(agentId, mode) {
+      await fetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trigger_mode: mode }),
+      });
+    }
+
+    async function updateRoomHops(hops) {
+      await fetch(`/api/rooms/${encodeURIComponent(state.currentRoomId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_agent_hops: Number(hops) }),
+      });
+    }
+
+    function buildAgentCommands(agent) {
+      const wsHost = location.hostname === 'localhost' ? `127.0.0.1:${location.port || 8765}` : location.host;
+      const wsUrl = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${wsHost}/ws/agent`;
+      const tok = agent.token;
+      const cursor = `data/cursor_${agent.handle}.json`;
+      const pyCmd = 'uv run python';
+      return {
+        claude: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool claude --cursor-file "${cursor}"`,
+        codex: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool codex --cursor-file "${cursor}"`,
+        agy: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool agy --cursor-file "${cursor}"`,
+        omp: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool omp --cursor-file "${cursor}"`,
+        mcode: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool mcode --cursor-file "${cursor}"`,
+        codebuddy: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool codebuddy --cursor-file "${cursor}"`,
+        gemini: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter cli --cli-tool gemini --cursor-file "${cursor}"`,
+        openai: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter openai --model gpt-4o-mini --openai-api-key YOUR_KEY --cursor-file "${cursor}"`,
+        demo: `${pyCmd} -m daemon.agent_daemon --hub "${wsUrl}" --token "${tok}" --adapter demo --persona assistant --cursor-file "${cursor}"`,
+      };
+    }
+
+    function detectDefaultToolKey(handle) {
+      const h = (handle || '').toLowerCase();
+      if (h.includes('codex')) return 'codex';
+      if (h.includes('agy') || h.includes('antigravity')) return 'agy';
+      if (h.includes('omp')) return 'omp';
+      if (h.includes('mcode') || h.includes('mimo')) return 'mcode';
+      if (h.includes('codebuddy') || h.includes('buddy')) return 'codebuddy';
+      if (h.includes('gemini')) return 'gemini';
+      if (h.includes('architect') || h.includes('reviewer')) return 'demo';
+      return 'claude';
+    }
+
+    function renderBotAvatarPicker() {
+      const groups = [
+        { key: 'robot', title: '卡通机器人' },
+        { key: 'animal', title: '卡通动物' },
+      ];
+      document.getElementById('agAvatarPicker').innerHTML = groups.map(g => {
+        const items = BOT_AVATARS.filter(a => a.group === g.key).map(a => `
+          <button type="button" class="avatar-option ${state.selectedAvatar === a.id ? 'selected' : ''}"
+                  data-avatar="${a.id}" title="${a.name}" onclick="selectBotAvatar('${a.id}')">
+            ${avatarSvg(a.id)}
+          </button>`).join('');
+        return `<div class="avatar-group"><div class="avatar-group-title">${g.title}</div><div class="avatar-picker">${items}</div></div>`;
+      }).join('');
+    }
+
+    function selectBotAvatar(id) {
+      if (!BOT_AVATAR_MAP[id]) return;
+      state.selectedAvatar = id;
+      document.querySelectorAll('#agAvatarPicker .avatar-option').forEach(el => {
+        el.classList.toggle('selected', el.dataset.avatar === id);
+      });
+    }
+
+    function openAgentModal() {
+      const me = getCurrentUser();
+      state.selectedAvatar = 'robot-blue';
+      renderBotAvatarPicker();
+      document.getElementById('agentModalTitle').textContent = '在本群注册我的 Agent Bot';
+      document.getElementById('agOwnerDisplay').value = me ? `${me.display_name} (@${me.handle})` : '我';
+      document.getElementById('agentFormWrap').style.display = 'block';
+      document.getElementById('agentResultWrap').style.display = 'none';
+      document.getElementById('agentModal').classList.add('open');
+    }
+
+    async function showAgentCommand(agentId) {
+      try {
+        const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`);
+        const data = await res.json();
+        if (!res.ok) return alert(data.error || '获取命令失败（请重启服务端以启用该接口）');
+        const ag = data.agent;
+        state.generatedCmds = buildAgentCommands(ag);
+        state.selectedToolKey = detectDefaultToolKey(ag.display_name + ' ' + ag.handle);
+        renderToolCommandTabs();
+        document.getElementById('agentModalTitle').textContent = `${ag.display_name} 接入命令`;
+        document.getElementById('agentResultHint').textContent = '选择对应工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）：';
+        document.getElementById('agentFormWrap').style.display = 'none';
+        document.getElementById('agentResultWrap').style.display = 'block';
+        document.getElementById('agentModal').classList.add('open');
+      } catch (err) {
+        alert('无法获取接入命令，请确认服务端正在运行。');
+      }
+    }
+
+    function renderToolCommandTabs() {
+      const labels = {
+        claude: 'Claude Code',
+        codex: 'Codex',
+        agy: 'Antigravity (agy)',
+        omp: 'OMP',
+        mcode: 'mcode',
+        codebuddy: 'CodeBuddy',
+        gemini: 'Gemini CLI',
+        openai: 'OpenAI API',
+        demo: 'Demo 测试',
+      };
+      document.getElementById('toolTabs').innerHTML = Object.keys(labels).map(k => `
+        <button class="tool-tab ${k === state.selectedToolKey ? 'active' : ''}" onclick="selectToolTab('${k}')">${labels[k]}</button>
+      `).join('');
+      document.getElementById('cmdDisplay').textContent = state.generatedCmds[state.selectedToolKey] || '';
+    }
+
+    function selectToolTab(key) {
+      state.selectedToolKey = key;
+      renderToolCommandTabs();
+    }
+
+    async function copyGeneratedCmd() {
+      const cmd = state.generatedCmds[state.selectedToolKey] || '';
+      if (!cmd) return;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        showToast('已复制启动命令', '在终端粘贴运行即可让该 Agent 常驻在线', null);
+      } catch (_) {
+        prompt('复制启动命令：', cmd);
+      }
+    }
+
+    function openInviteMembersModal() {
+      const room = getCurrentRoom();
+      const inRoom = new Set(room?.member_ids || []);
+      const notInRoom = state.participants.filter(p => !inRoom.has(p.id));
+      const box = document.getElementById('inviteCandidates');
+      box.innerHTML = notInRoom.length
+        ? notInRoom.map(p => `
+            <label class="check-row">
+              <input type="checkbox" class="invite-chk" value="${p.id}" />
+              <div class="mascot-wrap" style="width:26px;height:26px;border-radius:8px;">${avatarSvgFor(p, p.kind, p.handle)}</div>
+              <div>
+                <strong>${escapeHtml(p.display_name)}</strong> <span class="handle">@${escapeHtml(p.handle)}</span>
+                <div class="meta-small">${p.kind === 'human' ? '人类用户' : `AI Agent · 归属 ${escapeHtml(p.owner_name || '')}`}</div>
+              </div>
+            </label>
+          `).join('')
+        : '<div class="meta-small" style="padding:10px 0;">当前所有用户和 Agent 都已在本群中。</div>';
+      document.getElementById('inviteMembersModal').classList.add('open');
+    }
+
+    async function submitInviteMembers() {
+      const ids = Array.from(document.querySelectorAll('.invite-chk:checked')).map(el => el.value);
+      if (!ids.length) return closeModals();
+      const include_owned_agents = document.getElementById('bringOwnedAgentsChk').checked;
+      await fetch(`/api/rooms/${encodeURIComponent(state.currentRoomId)}/members`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ participant_ids: ids, include_owned_agents }),
+      });
+      closeModals();
+    }
+
+    function openJoinModal() {
+      document.getElementById('joinCodeInput').value = '';
+      document.getElementById('joinModal').classList.add('open');
+    }
+
+    async function submitJoinByCode() {
+      const invite_code = document.getElementById('joinCodeInput').value.trim();
+      if (!invite_code) return;
+      const include_owned_agents = document.getElementById('joinBringAgentsChk').checked;
+      const res = await fetch('/api/rooms/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ invite_code, participant_id: state.currentSenderId, include_owned_agents }),
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || '加入失败');
+      closeModals();
+      selectRoom(data.room.id);
+    }
+
+    function openRoomModal() {
+      document.getElementById('roomModal').classList.add('open');
+    }
+
+    function closeModals() {
+      document.querySelectorAll('.modal-backdrop').forEach(el => el.classList.remove('open'));
+    }
+
+    async function deleteAgent(agentId, displayName) {
+      if (!confirm(`确定要删除 Bot「${displayName}」吗？删除后其正在运行的 Daemon 连接会被断开。`)) return;
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || '删除失败（请重启服务端以启用删除接口）');
+        return;
+      }
+      showToast('已删除 Bot', `「${displayName}」已从系统中移除`, null);
+    }
+
+    async function createAgent() {
+      const display_name = document.getElementById('agName').value.trim();
+      const role_desc = document.getElementById('agDesc').value.trim();
+      const trigger_mode = document.getElementById('agMode').value;
+      if (!display_name) return alert('请填写 Bot 名称');
+
+      const res = await fetch('/api/agents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          display_name,
+          owner_id: state.currentSenderId,
+          role_desc,
+          trigger_mode,
+          avatar: state.selectedAvatar,
+          room_ids: [state.currentRoomId],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || '创建失败');
+
+      document.getElementById('agName').value = '';
+      document.getElementById('agDesc').value = '';
+      state.generatedCmds = buildAgentCommands(data.agent);
+      state.selectedToolKey = detectDefaultToolKey(data.agent.display_name + ' ' + data.agent.handle);
+      renderToolCommandTabs();
+
+      document.getElementById('agentModalTitle').textContent = `${data.agent.display_name} 注册成功`;
+      document.getElementById('agentResultHint').textContent = '注册成功！选择你要接入的工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）：';
+      document.getElementById('agentFormWrap').style.display = 'none';
+      document.getElementById('agentResultWrap').style.display = 'block';
+    }
+
+    async function createRoom() {
+      const name = document.getElementById('rmName').value.trim();
+      const description = document.getElementById('rmDesc').value.trim();
+      if (!name) return;
+      const res = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, description, creator_id: state.currentSenderId, include_owned_agents: true }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        closeModals();
+        selectRoom(data.room.id);
+      }
+    }
+
+    async function addHumanPrompt() {
+      const name = prompt('输入新用户昵称（例如：Bob）');
+      if (!name) return;
+      const handle = name.toLowerCase().replace(/[^a-z0-9_-]/g, '') || `user${Date.now() % 1000}`;
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ handle, display_name: name, room_ids: [state.currentRoomId] }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        state.currentSenderId = data.user.id;
+        localStorage.setItem('agenthub_user_id', data.user.id);
+      }
+    }
+
+    bootstrap();
+  </script>
+</body>
+</html>

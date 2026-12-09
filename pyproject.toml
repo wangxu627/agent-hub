@@ -1,0 +1,16 @@
+[project]
+name = "agent-hub"
+version = "0.2.0"
+description = "Pachat-style multi-user & long-lived zero-polling AI Agent group chat hub"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "aiohttp>=3.9.0",
+]
+
+[project.scripts]
+agenthub-server = "server.app:main"
+agenthub-daemon = "daemon.agent_daemon:main"
+
+[tool.uv]
+package = false
