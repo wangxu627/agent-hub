@@ -162,6 +162,7 @@
       background: #ffffff; border: 1px solid var(--border);
       border-radius: 18px; border-top-left-radius: 6px;
       padding: 12px 16px; box-shadow: var(--shadow-sm); flex: 1;
+      min-width: 0; overflow-wrap: break-word;
     }
     .msg.mine .msg-bubble {
       background: #14161a; color: #ffffff; border-color: #14161a;
@@ -171,7 +172,7 @@
       border-color: #f59e0b;
       box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.25);
     }
-    .msg-meta { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; font-size: 12px; }
+    .msg-meta { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-size: 12px; }
     .handle { color: var(--muted); font-size: 11.5px; }
     .msg.mine .handle { color: rgba(255, 255, 255, 0.65); }
     .tag {
@@ -180,7 +181,78 @@
     }
     .tag.human { background: #ecfdf5; color: #047857; }
     .tag.hop { background: #fef3c7; color: #b45309; }
-    .msg-text { white-space: pre-wrap; line-height: 1.6; font-size: 14px; word-break: break-word; }
+    .msg-text { line-height: 1.65; font-size: 14px; word-break: break-word; }
+    .msg-text > :first-child { margin-top: 0; }
+    .msg-text > :last-child { margin-bottom: 0; }
+    .msg-text p { margin: 0 0 8px; }
+    .msg-text h1, .msg-text h2, .msg-text h3, .msg-text h4 {
+      margin: 12px 0 6px; font-weight: 700; line-height: 1.35;
+    }
+    .msg-text h1 { font-size: 17px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+    .msg-text h2 { font-size: 15.5px; padding-bottom: 3px; border-bottom: 1px solid var(--border); }
+    .msg-text h3 { font-size: 14.5px; }
+    .msg-text h4 { font-size: 14px; color: var(--muted); }
+    .msg-text ul, .msg-text ol { margin: 4px 0 8px; padding-left: 20px; }
+    .msg-text li { margin: 2px 0; }
+    .msg-text blockquote {
+      margin: 8px 0; padding: 6px 12px;
+      border-left: 3px solid var(--border-strong);
+      background: var(--surface-soft); border-radius: 0 8px 8px 0;
+      color: var(--muted);
+    }
+    .msg-text hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+    .msg-text a { color: #2563eb; text-decoration: none; word-break: break-all; }
+    .msg-text a:hover { text-decoration: underline; }
+    .msg-text code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px; padding: 1px 5px; border-radius: 5px;
+      background: rgba(15, 23, 42, 0.06); color: #be185d;
+    }
+    .md-code-block {
+      margin: 8px 0; border-radius: 12px; overflow: hidden;
+      background: #14161a; border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .md-code-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 12px; background: rgba(255, 255, 255, 0.06);
+      font-size: 11px; color: #94a3b8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .md-copy-btn {
+      background: transparent; border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #cbd5e1; border-radius: 6px; padding: 1px 8px;
+      font-size: 11px; cursor: pointer; transition: all 0.12s;
+    }
+    .md-copy-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+    .md-code-block pre {
+      margin: 0; padding: 10px 12px; overflow-x: auto;
+      font-size: 12.5px; line-height: 1.55; color: #e2e8f0;
+    }
+    .md-code-block pre code {
+      background: transparent; color: inherit; padding: 0; border-radius: 0; font-size: inherit;
+    }
+    .md-table-wrap { margin: 8px 0; overflow-x: auto; max-width: 100%; }
+    .msg-text table {
+      border-collapse: collapse; width: 100%; font-size: 13px;
+      border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+    }
+    .msg-text th, .msg-text td {
+      padding: 6px 10px; border: 1px solid var(--border); text-align: left;
+    }
+    .msg-text th { background: var(--surface-soft); font-weight: 600; }
+    .msg.mine .msg-text h1, .msg.mine .msg-text h2 { border-bottom-color: rgba(255, 255, 255, 0.16); }
+    .msg.mine .msg-text h4 { color: rgba(255, 255, 255, 0.72); }
+    .msg.mine .msg-text code { background: rgba(255, 255, 255, 0.14); color: #fda4af; }
+    .msg.mine .msg-text blockquote {
+      background: rgba(255, 255, 255, 0.08); border-left-color: rgba(255, 255, 255, 0.3);
+      color: rgba(255, 255, 255, 0.8);
+    }
+    .msg.mine .msg-text a { color: #93c5fd; }
+    .msg.mine .msg-text hr { border-top-color: rgba(255, 255, 255, 0.18); }
+    .msg.mine .msg-text th { background: rgba(255, 255, 255, 0.1); }
+    .msg.mine .msg-text table, .msg.mine .msg-text th, .msg.mine .msg-text td {
+      border-color: rgba(255, 255, 255, 0.18);
+    }
     .mention {
       background: var(--highlight); color: #111;
       padding: 1px 6px; border-radius: 6px; font-weight: 600;
@@ -297,7 +369,7 @@
     }
     .modal-backdrop.open { display: flex; }
     .modal {
-      width: 560px; max-width: 92vw; max-height: 88vh; overflow-y: auto;
+      width: 560px; max-width: 92vw; max-height: 88vh; overflow-y: auto; overflow-x: hidden;
       background: #ffffff; border: 1px solid var(--border);
       border-radius: 22px; padding: 22px; box-shadow: var(--shadow-md);
     }
@@ -310,17 +382,61 @@
       border-radius: 12px; font-size: 13.5px; outline: none;
     }
     .field input:focus { border-color: var(--black); background: #fff; }
-    .avatar-picker { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; padding: 2px; }
+    .avatar-dropdown { position: relative; width: 100%; }
+    .avatar-trigger {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 6px 12px 6px 8px; border-radius: 12px; cursor: pointer;
+      background: var(--surface-soft); border: 1px solid var(--border-strong);
+      color: var(--text); font-size: 13.5px; transition: all .14s; text-align: left;
+    }
+    .avatar-trigger:hover { background: #fff; border-color: var(--black); }
+    .avatar-trigger.open { background: #fff; border-color: var(--black); box-shadow: 0 0 0 3px rgba(17,19,23,0.06); }
+    .avatar-trigger-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .avatar-trigger-preview {
+      width: 34px; height: 34px; border-radius: 10px; padding: 3px; flex-shrink: 0;
+      background: #fff; border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .avatar-trigger-preview svg { display: block; width: 100%; height: 100%; }
+    .avatar-trigger-meta { display: flex; flex-direction: column; min-width: 0; }
+    .avatar-trigger-name { font-weight: 600; font-size: 13.5px; line-height: 1.25; }
+    .avatar-trigger-group { font-size: 11px; color: var(--muted); }
+    .avatar-trigger-caret { font-size: 12px; color: var(--muted); transition: transform .15s; flex-shrink: 0; }
+    .avatar-trigger.open .avatar-trigger-caret { transform: rotate(180deg); }
+    .avatar-popup-backdrop { z-index: 75; }
+    .avatar-popup {
+      width: 460px; max-width: 92vw; max-height: 86vh; overflow-y: auto; overflow-x: hidden;
+      background: #ffffff; border: 1px solid var(--border);
+      border-radius: 22px; padding: 18px 20px 20px; box-shadow: var(--shadow-md);
+      animation: fadeUp 0.14s ease-out;
+    }
+    .avatar-popup-head {
+      display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;
+    }
+    .avatar-popup-head h4 { margin: 0; font-size: 15.5px; font-weight: 700; }
+    .avatar-popup-close {
+      width: 28px; height: 28px; border-radius: 999px; border: 1px solid var(--border-strong);
+      background: var(--surface-soft); color: var(--muted); cursor: pointer;
+      font-size: 15px; line-height: 1; display: flex; align-items: center; justify-content: center;
+      transition: all .12s;
+    }
+    .avatar-popup-close:hover { background: var(--black); color: #fff; border-color: var(--black); }
+    .avatar-picker-groups { width: 100%; }
+    .avatar-picker {
+      display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px; width: 100%; padding: 2px;
+    }
     .avatar-group + .avatar-group { margin-top: 12px; }
     .avatar-group-title { font-size: 11.5px; font-weight: 700; color: var(--muted); margin: 0 0 6px 2px; }
     .avatar-option {
-      aspect-ratio: 1; padding: 5px; border-radius: 12px; cursor: pointer;
+      width: 100%; min-width: 0; max-width: 100%; aspect-ratio: 1;
+      padding: 6px; border-radius: 12px; cursor: pointer; overflow: hidden;
       border: 1.5px solid var(--border); background: var(--surface-soft);
       display: flex; align-items: center; justify-content: center; transition: all .12s;
     }
     .avatar-option:hover { border-color: #a5b4fc; background: #eef2ff; transform: translateY(-1px); }
     .avatar-option.selected { border-color: #6366f1; background: #eef2ff; box-shadow: 0 0 0 2px rgba(99,102,241,.22); }
-    .avatar-option svg { width: 100%; height: 100%; }
+    .avatar-option svg { display: block; width: 100%; height: 100%; max-width: 48px; max-height: 48px; }
     .check-row {
       display: flex; align-items: center; gap: 10px;
       padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border);
@@ -456,7 +572,18 @@
         </div>
         <div class="field">
           <label>选择头像（内置卡通机器人 / 卡通动物）</label>
-          <div id="agAvatarPicker" class="avatar-picker-groups"></div>
+          <div id="agAvatarDropdown" class="avatar-dropdown">
+            <button type="button" id="agAvatarTrigger" class="avatar-trigger" onclick="openAvatarPopup()">
+              <span class="avatar-trigger-left">
+                <span id="agAvatarPreview" class="avatar-trigger-preview"></span>
+                <span class="avatar-trigger-meta">
+                  <span id="agAvatarLabel" class="avatar-trigger-name">经典蓝</span>
+                  <span id="agAvatarGroupLabel" class="avatar-trigger-group">卡通机器人 · 点击更换头像</span>
+                </span>
+              </span>
+              <span class="avatar-trigger-caret">更换 ›</span>
+            </button>
+          </div>
         </div>
         <div class="field">
           <label>职责分工</label>
@@ -540,6 +667,17 @@
         <button class="pill-btn" style="padding:8px 16px;" onclick="closeModals()">取消</button>
         <button class="btn-black" onclick="createRoom()">创建并带上我的 Agents</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Avatar Picker Popup Modal -->
+  <div id="avatarPickerModal" class="modal-backdrop avatar-popup-backdrop" onclick="if(event.target===this)closeAvatarPopover()">
+    <div class="avatar-popup">
+      <div class="avatar-popup-head">
+        <h4>选择 Bot 头像</h4>
+        <button type="button" class="avatar-popup-close" onclick="closeAvatarPopover()" title="关闭">×</button>
+      </div>
+      <div id="agAvatarPicker" class="avatar-picker-groups"></div>
     </div>
   </div>
 
@@ -821,8 +959,18 @@
       return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
-    function formatContent(str) {
-      let html = escapeHtml(str);
+    function copyCodeBlock(btn) {
+      const codeEl = btn.closest('.md-code-block')?.querySelector('pre code');
+      if (!codeEl) return;
+      const text = codeEl.textContent || '';
+      navigator.clipboard?.writeText(text).then(() => {
+        const prev = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = prev; }, 1400);
+      }).catch(() => {});
+    }
+
+    function highlightMentions(html) {
       const sorted = [...state.participants].sort((a, b) => (b.display_name || '').length - (a.display_name || '').length);
       const tokens = [];
       const seen = new Set();
@@ -839,10 +987,166 @@
       const pattern = tokens.map(t => escapeRegex(t.text)).join('|');
       if (!pattern) return html;
       const kindMap = new Map(tokens.map(t => [t.text.toLowerCase(), t.kind]));
-      return html.replace(new RegExp(`@(${pattern})`, 'gi'), (m, name) => {
-        const cls = kindMap.get(name.toLowerCase()) === 'human' ? 'mention human-mention' : 'mention';
-        return `<span class="${cls}">@${name}</span>`;
+      const re = new RegExp(`@(${pattern})`, 'gi');
+      // Only replace outside HTML tags so href/attributes are never touched
+      return html.split(/(<[^>]+>)/g).map(part => {
+        if (part.startsWith('<')) return part;
+        return part.replace(re, (m, name) => {
+          const cls = kindMap.get(name.toLowerCase()) === 'human' ? 'mention human-mention' : 'mention';
+          return `<span class="${cls}">@${name}</span>`;
+        });
+      }).join('');
+    }
+
+    function renderInlineMarkdown(raw) {
+      const inlineCodes = [];
+      let text = String(raw).replace(/`([^`\n]+)`/g, (_, code) => {
+        const idx = inlineCodes.length;
+        inlineCodes.push(`<code>${escapeHtml(code)}</code>`);
+        return `\u0000IC${idx}\u0000`;
       });
+
+      let html = escapeHtml(text);
+      // Safe Markdown links [label](https://...)
+      html = html.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+        const safeUrl = url.replace(/"/g, '&quot;');
+        return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      });
+      // Bold, italic, strikethrough
+      html = html.replace(/\*\*([^\n*]+?)\*\*/g, '<strong>$1</strong>');
+      html = html.replace(/__([^\n_]+?)__/g, '<strong>$1</strong>');
+      html = html.replace(/~~([^\n~]+?)~~/g, '<del>$1</del>');
+      html = html.replace(/(^|[^*\w])\*([^\s*][^\n*]*?[^\s*]|[^\s*])\*(?!\*)/g, '$1<em>$2</em>');
+      // Highlight @mentions outside tags
+      html = highlightMentions(html);
+      // Restore inline code
+      html = html.replace(/\u0000IC(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)] || '');
+      return html;
+    }
+
+    function splitTableRow(line) {
+      const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+      return trimmed.split('|').map(c => c.trim());
+    }
+
+    function formatContent(str) {
+      const normalized = String(str || '').replace(/\r\n?/g, '\n');
+      const codeBlocks = [];
+      const withPlaceholders = normalized.replace(/```([^\n`]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        const cleanLang = escapeHtml((lang || '').trim() || 'code');
+        const cleanCode = escapeHtml(code.replace(/\n$/, ''));
+        codeBlocks.push(
+          `<div class="md-code-block"><div class="md-code-head"><span>${cleanLang}</span><button type="button" class="md-copy-btn" onclick="copyCodeBlock(this)">复制</button></div><pre><code>${cleanCode}</code></pre></div>`
+        );
+        return `\n\u0000CB${idx}\u0000\n`;
+      });
+
+      const lines = withPlaceholders.split('\n');
+      const out = [];
+      let i = 0;
+
+      const isSpecialStart = (line, nextLine) => {
+        const t = line.trim();
+        if (!t) return true;
+        if (/^\u0000CB\d+\u0000$/.test(t)) return true;
+        if (/^#{1,4}\s+/.test(t)) return true;
+        if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) return true;
+        if (/^>\s?/.test(t)) return true;
+        if (/^[-*+]\s+/.test(t)) return true;
+        if (/^\d+\.\s+/.test(t)) return true;
+        if (t.includes('|') && nextLine && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(nextLine)) return true;
+        return false;
+      };
+
+      while (i < lines.length) {
+        const rawLine = lines[i];
+        const trimmed = rawLine.trim();
+
+        if (!trimmed) { i++; continue; }
+
+        const cbMatch = trimmed.match(/^\u0000CB(\d+)\u0000$/);
+        if (cbMatch) {
+          out.push(codeBlocks[Number(cbMatch[1])] || '');
+          i++;
+          continue;
+        }
+
+        const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+        if (headingMatch) {
+          const level = headingMatch[1].length;
+          out.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
+          i++;
+          continue;
+        }
+
+        if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+          out.push('<hr />');
+          i++;
+          continue;
+        }
+
+        // GFM Table
+        if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+          const headers = splitTableRow(rawLine);
+          i += 2;
+          const bodyRows = [];
+          while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+            bodyRows.push(splitTableRow(lines[i]));
+            i++;
+          }
+          const thead = `<thead><tr>${headers.map(h => `<th>${renderInlineMarkdown(h)}</th>`).join('')}</tr></thead>`;
+          const tbody = bodyRows.length
+            ? `<tbody>${bodyRows.map(r => `<tr>${headers.map((_, ci) => `<td>${renderInlineMarkdown(r[ci] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`
+            : '';
+          out.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
+          continue;
+        }
+
+        // Blockquote
+        if (/^>\s?/.test(trimmed)) {
+          const quoteLines = [];
+          while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+            quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+            i++;
+          }
+          out.push(`<blockquote>${quoteLines.map(renderInlineMarkdown).join('<br>')}</blockquote>`);
+          continue;
+        }
+
+        // Unordered list
+        if (/^[-*+]\s+/.test(trimmed)) {
+          const items = [];
+          while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+            items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, ''))}</li>`);
+            i++;
+          }
+          out.push(`<ul>${items.join('')}</ul>`);
+          continue;
+        }
+
+        // Ordered list
+        if (/^\d+\.\s+/.test(trimmed)) {
+          const items = [];
+          while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+            items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+            i++;
+          }
+          out.push(`<ol>${items.join('')}</ol>`);
+          continue;
+        }
+
+        // Paragraph
+        const paraLines = [rawLine];
+        i++;
+        while (i < lines.length && !isSpecialStart(lines[i], lines[i + 1])) {
+          paraLines.push(lines[i]);
+          i++;
+        }
+        out.push(`<p>${paraLines.map(renderInlineMarkdown).join('<br>')}</p>`);
+      }
+
+      return out.join('');
     }
 
     function fmtTime(ts) {
@@ -1375,6 +1679,27 @@
       return 'claude';
     }
 
+    function updateAvatarTrigger() {
+      const a = BOT_AVATAR_MAP[state.selectedAvatar] || BOT_AVATARS[0];
+      if (!a) return;
+      document.getElementById('agAvatarPreview').innerHTML = avatarSvg(a.id);
+      document.getElementById('agAvatarLabel').textContent = a.name;
+      document.getElementById('agAvatarGroupLabel').textContent = `${a.group === 'robot' ? '卡通机器人' : '卡通动物'} · 点击更换头像`;
+    }
+
+    function openAvatarPopup() {
+      renderBotAvatarPicker();
+      document.getElementById('avatarPickerModal')?.classList.add('open');
+    }
+
+    function closeAvatarPopover() {
+      document.getElementById('avatarPickerModal')?.classList.remove('open');
+    }
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') closeAvatarPopover();
+    });
+
     function renderBotAvatarPicker() {
       const groups = [
         { key: 'robot', title: '卡通机器人' },
@@ -1388,6 +1713,7 @@
           </button>`).join('');
         return `<div class="avatar-group"><div class="avatar-group-title">${g.title}</div><div class="avatar-picker">${items}</div></div>`;
       }).join('');
+      updateAvatarTrigger();
     }
 
     function selectBotAvatar(id) {
@@ -1396,11 +1722,14 @@
       document.querySelectorAll('#agAvatarPicker .avatar-option').forEach(el => {
         el.classList.toggle('selected', el.dataset.avatar === id);
       });
+      updateAvatarTrigger();
+      closeAvatarPopover();
     }
 
     function openAgentModal() {
       const me = getCurrentUser();
       state.selectedAvatar = 'robot-blue';
+      closeAvatarPopover();
       renderBotAvatarPicker();
       document.getElementById('agentModalTitle').textContent = '在本群注册我的 Agent Bot';
       document.getElementById('agOwnerDisplay').value = me ? `${me.display_name} (@${me.handle})` : '我';
@@ -1519,6 +1848,7 @@
     }
 
     function closeModals() {
+      closeAvatarPopover();
       document.querySelectorAll('.modal-backdrop').forEach(el => el.classList.remove('open'));
     }
 
