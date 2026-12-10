@@ -539,6 +539,7 @@
         <div style="display:flex;gap:4px;">
           <button id="addHumanBtn" class="pill-btn" style="display:none;" onclick="addHumanPrompt()">+ 新用户</button>
           <button id="adminCreateUserBtn" class="pill-btn" style="display:none;" onclick="openAdminCreateUserModal()">账号管理</button>
+          <button id="logoutBtn" class="pill-btn" style="display:none;" onclick="logoutUser()">退出登录</button>
         </div>
       </div>
       <div id="authedUserBox" style="display:none;margin-top:6px;padding:7px 10px;background:#fff;border:1px solid var(--border-strong);border-radius:10px;font-size:12.5px;font-weight:600;"></div>
@@ -1701,7 +1702,8 @@
           connectWS();
         }
       } catch (err) {
-        showToast('无法连接服务端', '请确认 AgentHub Server 已启动并通过 http://127.0.0.1:8765 访问', null);
+        console.error('[AgentHub] bootstrap failed:', err);
+        showToast('无法连接服务端', `请确认 AgentHub Server 已启动并通过 ${location.origin} 访问（${err?.message || err}）`, null);
       }
     }
 
