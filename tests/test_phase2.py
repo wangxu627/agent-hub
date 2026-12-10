@@ -212,3 +212,86 @@ def test_password_auth_ownership_and_offline_queue_and_tasks(tmp_path: Path) -> 
                 await client_b.close()
 
     asyncio.run(run())
+
+
+def test_admin_account_creation_and_identity_switch_restriction(tmp_path: Path) -> None:
+    async def run() -> None:
+        db_path = tmp_path / "admin_roles.db"
+        # Default create_app() now defaults to password auth mode
+        app = create_app(db_path=str(db_path))
+        assert app["auth_mode"] == "password"
+
+        async with TestServer(app) as server:
+            admin_client = TestClient(server)
+            bob_client = TestClient(server)
+            charlie_client = TestClient(server)
+            await admin_client.start_server()
+            await bob_client.start_server()
+            await charlie_client.start_server()
+            try:
+                # Default admin (@me) logs in with default initial password
+                r_adm = await admin_client.post("/api/auth/login", json={"handle": "me", "password": "admin123"})
+                assert r_adm.status == 200
+                adm_user = (await r_adm.json())["user"]
+                assert adm_user["is_admin"] is True
+
+                # Admin creates an account for Bob
+                r_create_bob = await admin_client.post(
+                    "/api/admin/users",
+                    json={"handle": "bob", "display_name": "Bob", "password": "bobpass"},
+                )
+                assert r_create_bob.status == 201
+                bob_user = (await r_create_bob.json())["user"]
+                assert bob_user["is_admin"] is False
+
+                # Bob logs in using the admin-created credentials
+                r_bob_login = await bob_client.post("/api/auth/login", json={"handle": "bob", "password": "bobpass"})
+                assert r_bob_login.status == 200
+                assert (await r_bob_login.json())["user"]["id"] == bob_user["id"]
+
+                # Charlie registers himself (is_admin must be False)
+                r_charlie = await charlie_client.post(
+                    "/api/auth/register",
+                    json={"handle": "charlie", "display_name": "Charlie", "password": "charliepass"},
+                )
+                assert r_charlie.status == 201
+                charlie_user = (await r_charlie.json())["user"]
+                assert charlie_user["is_admin"] is False
+
+                # Non-admin (Bob) CANNOT create accounts for others -> 403
+                r_bob_admin = await bob_client.post(
+                    "/api/admin/users",
+                    json={"handle": "dave", "display_name": "Dave", "password": "davepass"},
+                )
+                assert r_bob_admin.status == 403
+
+                # Non-admin (Bob) CANNOT switch identity when posting message -> 403
+                r_bob_spoof = await bob_client.post(
+                    "/api/rooms/general/messages",
+                    json={"sender_id": charlie_user["id"], "content": "impersonating charlie"},
+                )
+                assert r_bob_spoof.status == 403
+
+                # Non-admin (Bob) CANNOT switch identity over WS -> error event
+                async with bob_client.ws_connect("/ws/user") as ws_bob:
+                    _ = await ws_bob.receive_json()
+                    await ws_bob.send_json(
+                        {"type": "message.send", "room_id": "general", "sender_id": charlie_user["id"], "content": "ws spoof"}
+                    )
+                    err_ev = await asyncio.wait_for(ws_bob.receive_json(), timeout=2.0)
+                    assert err_ev["type"] == "error"
+
+                # Admin CAN switch identity to act as Bob when posting
+                r_adm_switch = await admin_client.post(
+                    "/api/rooms/general/messages",
+                    json={"sender_id": bob_user["id"], "content": "admin acting as bob"},
+                )
+                assert r_adm_switch.status == 201
+                msg_switched = (await r_adm_switch.json())["message"]
+                assert msg_switched["sender_id"] == bob_user["id"]
+            finally:
+                await admin_client.close()
+                await bob_client.close()
+                await charlie_client.close()
+
+    asyncio.run(run())

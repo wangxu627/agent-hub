@@ -162,7 +162,10 @@ class Database:
             self.conn.execute("ALTER TABLE participants ADD COLUMN avatar TEXT DEFAULT ''")
         if "password_hash" not in part_cols:
             self.conn.execute("ALTER TABLE participants ADD COLUMN password_hash TEXT DEFAULT ''")
+        if "is_admin" not in part_cols:
+            self.conn.execute("ALTER TABLE participants ADD COLUMN is_admin INTEGER DEFAULT 0")
         self.conn.commit()
+
     def _seed_defaults(self) -> None:
         now = time.time()
         cur = self.conn.execute("SELECT COUNT(*) FROM rooms")
@@ -184,15 +187,15 @@ class Database:
         cur = self.conn.execute("SELECT COUNT(*) FROM participants WHERE kind='human'")
         if cur.fetchone()[0] == 0:
             humans = [
-                ("user-owner", "me", "我 (群主)", "#10b981", "人类群主"),
-                ("user-alice", "alice", "Alice", "#0ea5e9", "协作伙伴"),
+                ("user-owner", "me", "我 (群主)", "#10b981", "人类群主", 1),
+                ("user-alice", "alice", "Alice", "#0ea5e9", "协作伙伴", 0),
             ]
-            for uid, handle, name, color, desc in humans:
+            for uid, handle, name, color, desc, is_adm in humans:
                 self.conn.execute(
                     """INSERT INTO participants
-                       (id, handle, display_name, kind, avatar_color, owner_id, owner_name, role_desc, token, trigger_mode, created_at)
-                       VALUES (?, ?, ?, 'human', ?, ?, ?, ?, NULL, 'mention', ?)""",
-                    (uid, handle, name, color, uid, name, desc, now),
+                       (id, handle, display_name, kind, avatar_color, owner_id, owner_name, role_desc, token, trigger_mode, is_admin, created_at)
+                       VALUES (?, ?, ?, 'human', ?, ?, ?, ?, NULL, 'mention', ?, ?)""",
+                    (uid, handle, name, color, uid, name, desc, is_adm, now),
                 )
             for room_id in ("general", "dev-review"):
                 self.conn.execute(
@@ -204,6 +207,19 @@ class Database:
                 ("general", "user-alice", now),
             )
 
+        # Ensure default owner is admin and has an initial password when none is set yet
+        owner_row = self.conn.execute(
+            "SELECT id, password_hash, is_admin FROM participants WHERE id = 'user-owner'"
+        ).fetchone()
+        if owner_row:
+            if not owner_row["is_admin"]:
+                self.conn.execute("UPDATE participants SET is_admin = 1 WHERE id = 'user-owner'")
+            if not (owner_row["password_hash"] or "").strip():
+                default_pw = os.environ.get("AGENTHUB_ADMIN_PASSWORD", "admin123")
+                self.conn.execute(
+                    "UPDATE participants SET password_hash = ? WHERE id = 'user-owner'",
+                    (hash_password(default_pw),),
+                )
         cur = self.conn.execute("SELECT COUNT(*) FROM participants WHERE kind='agent'")
         if cur.fetchone()[0] == 0:
             demo_agents = [
@@ -593,10 +609,11 @@ class Database:
         password: str,
         avatar_color: str = "#06b6d4",
         room_ids: Optional[List[str]] = None,
+        is_admin: bool = False,
     ) -> Dict[str, Any]:
         clean_handle = "".join(c for c in handle.lower().strip() if c.isalnum() or c in ("-", "_"))
         if not clean_handle:
-            raise ValueError("Invalid handle")
+            raise ValueError("账号格式无效（仅支持字母、数字、下划线或短横线）")
         if not password or len(password) < 4:
             raise ValueError("密码长度至少为 4 位")
         existing = self.get_participant_by_handle(clean_handle)
@@ -608,9 +625,20 @@ class Database:
         pw_hash = hash_password(password)
         self.conn.execute(
             """INSERT INTO participants
-               (id, handle, display_name, kind, avatar_color, owner_id, owner_name, role_desc, token, trigger_mode, password_hash, created_at)
-               VALUES (?, ?, ?, 'human', ?, ?, ?, '团队成员', NULL, 'mention', ?, ?)""",
-            (uid, clean_handle, clean_name, avatar_color, uid, clean_name, pw_hash, now),
+               (id, handle, display_name, kind, avatar_color, owner_id, owner_name, role_desc, token, trigger_mode, password_hash, is_admin, created_at)
+               VALUES (?, ?, ?, 'human', ?, ?, ?, ?, NULL, 'mention', ?, ?, ?)""",
+            (
+                uid,
+                clean_handle,
+                clean_name,
+                avatar_color,
+                uid,
+                clean_name,
+                "管理员" if is_admin else "团队成员",
+                pw_hash,
+                1 if is_admin else 0,
+                now,
+            ),
         )
         target_rooms = room_ids if room_ids is not None else [r["id"] for r in self.list_rooms()]
         for rid in target_rooms:
@@ -620,7 +648,6 @@ class Database:
             )
         self.conn.commit()
         return self.get_participant_by_id(uid)  # type: ignore[return-value]
-
     def authenticate_human(self, handle: str, password: str) -> Optional[Dict[str, Any]]:
         user = self.get_participant_by_handle(handle.strip())
         if not user or user["kind"] != "human":

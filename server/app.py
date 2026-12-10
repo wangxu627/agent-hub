@@ -67,6 +67,7 @@ class ChatHub:
     def sanitize_participant(self, p: Dict[str, Any], include_token: bool = False) -> Dict[str, Any]:
         item = dict(p)
         item.pop("password_hash", None)
+        item["is_admin"] = bool(item.get("is_admin"))
         if not include_token:
             item.pop("token", None)
         if item["kind"] == "agent":
@@ -82,6 +83,7 @@ class ChatHub:
             item["online"] = True
             item["status"] = "online"
         return item
+
     async def broadcast_to_users(self, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, ensure_ascii=False)
         dead: List[web.WebSocketResponse] = []
@@ -348,9 +350,9 @@ SESSION_COOKIE_NAME = "agenthub_session"
 def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = None) -> web.Application:
     db = Database(db_path=db_path)
     hub = ChatHub(db=db)
-    resolved_auth_mode = (auth_mode or os.environ.get("AGENTHUB_AUTH_MODE", "dev")).strip().lower()
+    resolved_auth_mode = (auth_mode or os.environ.get("AGENTHUB_AUTH_MODE", "password")).strip().lower()
     if resolved_auth_mode not in ("dev", "password"):
-        resolved_auth_mode = "dev"
+        resolved_auth_mode = "password"
 
     app = web.Application()
     app["db"] = db
@@ -376,6 +378,25 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         if not user:
             return None, web.json_response({"error": "未登录或会话已过期"}, status=401)
         return user, None
+
+    def _resolve_acting_human(
+        user: Optional[Dict[str, Any]], requested_id: Optional[str]
+    ) -> tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
+        clean_req = (requested_id or "").strip()
+        if user is None:
+            target_id = clean_req or "user-owner"
+            target = db.get_participant_by_id(target_id)
+            if not target:
+                return None, web.json_response({"error": "sender not found"}, status=404)
+            return target, None
+        if not clean_req or clean_req == user["id"]:
+            return user, None
+        if not user.get("is_admin"):
+            return None, web.json_response({"error": "仅管理员允许切换身份"}, status=403)
+        target = db.get_participant_by_id(clean_req)
+        if not target or target["kind"] != "human":
+            return None, web.json_response({"error": "目标用户不存在"}, status=404)
+        return target, None
 
     async def index(_: web.Request) -> web.FileResponse:
         return web.FileResponse(os.path.join(web_dir, "index.html"))
@@ -460,6 +481,51 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
                 "user": hub.sanitize_participant(user) if user else None,
             }
         )
+
+    async def auth_change_password(request: web.Request) -> web.Response:
+        user, err_resp = _require_password_user(request)
+        if err_resp:
+            return err_resp
+        if not user:
+            return web.json_response({"error": "dev 模式不支持修改密码"}, status=400)
+        data = await request.json()
+        old_pw = str(data.get("old_password") or "")
+        new_pw = str(data.get("new_password") or "")
+        if len(new_pw) < 4:
+            return web.json_response({"error": "新密码长度至少为 4 位"}, status=400)
+        if not db.authenticate_human(user["handle"], old_pw):
+            return web.json_response({"error": "原密码不正确"}, status=401)
+        db.set_human_password(user["id"], new_pw)
+        return web.json_response({"ok": True})
+
+    async def admin_create_user(request: web.Request) -> web.Response:
+        user, err_resp = _require_password_user(request)
+        if err_resp:
+            return err_resp
+        if resolved_auth_mode == "password" and (not user or not user.get("is_admin")):
+            return web.json_response({"error": "仅管理员可以创建他人账号"}, status=403)
+        data = await request.json()
+        handle = (data.get("handle") or "").strip()
+        display_name = (data.get("display_name") or handle).strip()
+        password = str(data.get("password") or "")
+        is_admin = bool(data.get("is_admin", False))
+        room_ids = data.get("room_ids")
+        if not handle or not password:
+            return web.json_response({"error": "账号与初始密码不能为空"}, status=400)
+        try:
+            created = db.register_human(
+                handle=handle,
+                display_name=display_name,
+                password=password,
+                avatar_color=data.get("avatar_color") or "#06b6d4",
+                room_ids=room_ids,
+                is_admin=is_admin,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await hub.broadcast_presence()
+        await hub.broadcast_rooms()
+        return web.json_response({"user": hub.sanitize_participant(created)}, status=201)
     async def list_room_messages(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
         after_seq = int(request.query.get("after_seq", "0"))
@@ -479,7 +545,10 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         room_id = re.sub(r"[^a-z0-9_-]+", "-", raw_id).strip("-") or f"room-{int(time.time())}"
         if db.get_room(room_id):
             room_id = f"{room_id}-{int(time.time()) % 10000}"
-        creator_id = user["id"] if user else (data.get("creator_id") or "user-owner")
+        acting_creator, act_err = _resolve_acting_human(user, data.get("creator_id"))
+        if act_err:
+            return act_err
+        creator_id = acting_creator["id"]  # type: ignore[index]
         initial_members = list(data.get("member_ids") or [])
         if data.get("include_owned_agents", True):
             for ag in db.list_agents_by_owner(creator_id):
@@ -537,9 +606,13 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
             return err_resp
         data = await request.json()
         code = (data.get("invite_code") or "").strip()
-        participant_id = user["id"] if user else data.get("participant_id")
+        acting_member, act_err = _resolve_acting_human(user, data.get("participant_id"))
+        if act_err:
+            return act_err
+        participant_id = acting_member["id"]  # type: ignore[index]
         if not code or not participant_id:
             return web.json_response({"error": "invite_code and participant_id are required"}, status=400)
+        room = db.get_room_by_invite_code(code)
         if not room:
             return web.json_response({"error": "无效的群组邀请码"}, status=404)
         pids = [participant_id]
@@ -557,7 +630,10 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         data = await request.json()
         display_name = (data.get("display_name") or data.get("handle") or "").strip()
         handle = (data.get("handle") or "").strip() or None
-        owner_id = user["id"] if user else (data.get("owner_id") or "user-owner").strip()
+        acting_owner, act_err = _resolve_acting_human(user, data.get("owner_id"))
+        if act_err:
+            return act_err
+        owner_id = acting_owner["id"]  # type: ignore[index]
         owner = db.get_participant_by_id(owner_id)
         owner_name = owner["display_name"] if owner else (data.get("owner_name") or "me").strip()
         owner_handle = owner["handle"] if owner else "user"
@@ -693,16 +769,11 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         reply_to = data.get("reply_to")
         if not content:
             return web.json_response({"error": "content is required"}, status=400)
-        if user:
-            sender = user
-        else:
-            sender_id = data.get("sender_id") or "user-owner"
-            sender = db.get_participant_by_id(sender_id)
-        if not sender:
-            return web.json_response({"error": "sender not found"}, status=404)
-        msg = await hub.publish_message(room_id=room_id, sender=sender, content=content, reply_to=reply_to)
+        sender, act_err = _resolve_acting_human(user, data.get("sender_id"))
+        if act_err:
+            return act_err
+        msg = await hub.publish_message(room_id=room_id, sender=sender, content=content, reply_to=reply_to)  # type: ignore[arg-type]
         return web.json_response({"message": msg}, status=201)
-
     async def list_tasks_handler(request: web.Request) -> web.Response:
         owner_id = request.query.get("owner_id") or None
         status = request.query.get("status") or None
@@ -814,7 +885,17 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
                     content = (event.get("content") or "").strip()
                     reply_to = event.get("reply_to")
                     if authed_user:
-                        sender = authed_user
+                        req_sid = (event.get("sender_id") or "").strip()
+                        if req_sid and req_sid != authed_user["id"]:
+                            if not authed_user.get("is_admin"):
+                                await ws.send_str(
+                                    json.dumps({"type": "error", "error": "仅管理员允许切换身份"}, ensure_ascii=False)
+                                )
+                                continue
+                            target = db.get_participant_by_id(req_sid)
+                            sender = target if (target and target["kind"] == "human") else authed_user
+                        else:
+                            sender = authed_user
                     else:
                         sender_id = event.get("sender_id", "user-owner")
                         sender = db.get_participant_by_id(sender_id)
@@ -977,6 +1058,8 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     app.router.add_put("/api/agents/{agent_id}/summary", put_agent_summary)
     app.router.add_post("/api/users", create_human)
     app.router.add_get("/api/tasks", list_tasks_handler)
+    app.router.add_post("/api/auth/change-password", auth_change_password)
+    app.router.add_post("/api/admin/users", admin_create_user)
     app.router.add_post("/api/tasks", create_task_handler)
     app.router.add_patch("/api/tasks/{task_id}", update_task_handler)
     app.router.add_get("/api/audit-logs", list_audit_logs_handler)
@@ -1038,6 +1121,15 @@ def main() -> None:
             f"[AgentHub] LAN URL: http://{lan_ip}:{args.port} | Daemon WS: ws://{lan_ip}:{args.port}/ws/agent",
             flush=True,
         )
+    auth_mode_active = app["auth_mode"]
+    if auth_mode_active == "password":
+        default_admin_pw = os.environ.get("AGENTHUB_ADMIN_PASSWORD", "admin123")
+        print(
+            f"[AgentHub] Auth mode: password (管理员账号: @me | 默认初始密码: {default_admin_pw})",
+            flush=True,
+        )
+    else:
+        print("[AgentHub] Auth mode: dev (免登录调试模式)", flush=True)
     try:
         web.run_app(app, host=args.host, port=args.port, print=None)
     except OSError as exc:

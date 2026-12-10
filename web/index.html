@@ -534,13 +534,17 @@
     <div id="roomList" class="list" style="flex:1;"></div>
 
     <div class="sender-switcher">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span style="color:var(--muted);font-weight:600;">当前登录身份</span>
-        <button id="addHumanBtn" class="pill-btn" onclick="addHumanPrompt()">+ 新用户</button>
-        <button id="logoutBtn" class="pill-btn" style="display:none;" onclick="logoutUser()">退出登录</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+        <span id="identityHeaderLabel" style="color:var(--muted);font-weight:600;">当前登录身份</span>
+        <div style="display:flex;gap:4px;">
+          <button id="addHumanBtn" class="pill-btn" style="display:none;" onclick="addHumanPrompt()">+ 新用户</button>
+          <button id="adminCreateUserBtn" class="pill-btn" style="display:none;" onclick="openAdminCreateUserModal()">+ 创建账号</button>
+          <button id="logoutBtn" class="pill-btn" style="display:none;" onclick="logoutUser()">退出登录</button>
+        </div>
       </div>
-      <select id="senderSelect"></select>
       <div id="authedUserBox" style="display:none;margin-top:6px;padding:7px 10px;background:#fff;border:1px solid var(--border-strong);border-radius:10px;font-size:12.5px;font-weight:600;"></div>
+      <div id="adminSwitchLabel" style="display:none;margin-top:7px;font-size:11px;color:var(--muted);">管理员代发 / 切换身份：</div>
+      <select id="senderSelect" style="display:none;"></select>
     </div>
   </aside>
 
@@ -787,12 +791,52 @@
         <label>密码</label>
         <input id="authPassword" type="password" placeholder="至少 4 位密码" onkeydown="if(event.key==='Enter')submitAuthForm()" />
       </div>
+      <div id="authLoginHint" class="meta-small" style="margin-bottom:8px;">
+        没有账号可点上方「注册新账号」，或由管理员创建后直接登录。默认管理员账号：<code>me</code>。
+      </div>
       <div class="modal-actions">
         <button id="authSubmitBtn" type="button" class="btn-black" style="width:100%;" onclick="submitAuthForm()">登录进入</button>
       </div>
     </div>
   </div>
 
+  <!-- Admin Create User Account Modal -->
+  <div id="adminCreateUserModal" class="modal-backdrop" style="z-index:85;">
+    <div class="modal" style="width:440px;">
+      <h3>管理员创建团队成员账号</h3>
+      <div id="adminCreateFormWrap">
+        <div id="adminCreateErrorBox" class="auth-error"></div>
+        <div class="field">
+          <label>账号 Handle（英文/数字，例如 bob）</label>
+          <input id="admNewHandle" placeholder="bob" />
+        </div>
+        <div class="field">
+          <label>显示名称（群聊中展示）</label>
+          <input id="admNewDisplayName" placeholder="Bob" />
+        </div>
+        <div class="field">
+          <label>初始密码（至少 4 位）</label>
+          <input id="admNewPassword" type="text" placeholder="例如 bob1234" />
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-top:8px;cursor:pointer;">
+          <input type="checkbox" id="admNewIsAdmin" />
+          <span>授予管理员权限（允许切换身份及创建账号）</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" style="padding:8px 16px;" onclick="closeModals()">取消</button>
+          <button type="button" class="btn-black" onclick="submitAdminCreateUser()">创建账号</button>
+        </div>
+      </div>
+      <div id="adminCreateResultWrap" style="display:none;">
+        <p style="font-size:13px;color:var(--green);font-weight:600;margin-top:0;">账号已创建！可将以下登录信息发给同事：</p>
+        <div id="adminCreateSummary" class="code-box"></div>
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" style="padding:8px 14px;" onclick="copyAdminCreatedSummary()">复制登录信息</button>
+          <button type="button" class="btn-black" onclick="closeModals()">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
   <script>
     let state = {
       rooms: [],
@@ -1558,36 +1602,53 @@
     async function logoutUser() {
       await fetch('/api/auth/logout', { method: 'POST' });
       state.currentUser = null;
+      state.currentSenderId = '';
+      localStorage.removeItem('agenthub_user_id');
       if (state.ws) {
         try { state.ws.close(); } catch (_) {}
         state.ws = null;
       }
-      document.getElementById('authModal').classList.add('open');
+      syncAuthUI();
     }
 
     function syncAuthUI() {
       const sel = document.getElementById('senderSelect');
+      const adminSwitchLabel = document.getElementById('adminSwitchLabel');
       const addBtn = document.getElementById('addHumanBtn');
+      const adminCreateBtn = document.getElementById('adminCreateUserBtn');
       const logoutBtn = document.getElementById('logoutBtn');
       const authedBox = document.getElementById('authedUserBox');
       const authModal = document.getElementById('authModal');
 
       if (state.authMode === 'password') {
-        sel.style.display = 'none';
         addBtn.style.display = 'none';
         if (state.currentUser) {
+          const isAdmin = Boolean(state.currentUser.is_admin);
           logoutBtn.style.display = 'inline-block';
           authedBox.style.display = 'block';
-          authedBox.textContent = `${state.currentUser.display_name} (@${state.currentUser.handle})`;
+          authedBox.textContent = isAdmin
+            ? `管理员: ${state.currentUser.display_name} (@${state.currentUser.handle})`
+            : `${state.currentUser.display_name} (@${state.currentUser.handle})`;
+          adminCreateBtn.style.display = isAdmin ? 'inline-block' : 'none';
+          sel.style.display = isAdmin ? 'block' : 'none';
+          if (adminSwitchLabel) adminSwitchLabel.style.display = isAdmin ? 'block' : 'none';
+          if (!isAdmin) {
+            state.currentSenderId = state.currentUser.id;
+          }
           authModal.classList.remove('open');
         } else {
           logoutBtn.style.display = 'none';
           authedBox.style.display = 'none';
+          adminCreateBtn.style.display = 'none';
+          sel.style.display = 'none';
+          if (adminSwitchLabel) adminSwitchLabel.style.display = 'none';
           authModal.classList.add('open');
         }
       } else {
         sel.style.display = 'block';
+        if (adminSwitchLabel) adminSwitchLabel.style.display = 'none';
         addBtn.style.display = 'inline-block';
+        adminCreateBtn.style.display = 'none';
         logoutBtn.style.display = 'none';
         authedBox.style.display = 'none';
         authModal.classList.remove('open');
@@ -1601,7 +1662,7 @@
         const data = await res.json();
         state.rooms = data.rooms;
         state.participants = data.participants;
-        state.authMode = data.auth_mode || 'dev';
+        state.authMode = data.auth_mode || 'password';
         state.currentUser = data.current_user || null;
         state.lanIp = data.lan_ip || '';
         if (state.authMode === 'password') {
@@ -1610,7 +1671,9 @@
             renderAll();
             return;
           }
-          state.currentSenderId = state.currentUser.id;
+          if (!state.currentUser.is_admin || !state.participants.find(p => p.id === state.currentSenderId && p.kind === 'human')) {
+            state.currentSenderId = state.currentUser.id;
+          }
         } else {
           syncAuthUI();
           if (!state.participants.find(p => p.id === state.currentSenderId)) {
@@ -1618,7 +1681,6 @@
             if (firstHuman) state.currentSenderId = firstHuman.id;
           }
         }
-
         if (state.rooms.length && !state.rooms.find(r => r.id === state.currentRoomId)) {
           state.currentRoomId = state.rooms[0].id;
         }
@@ -1683,6 +1745,8 @@
             p.status_detail = event.stage || '';
           }
           renderThinkingBar();
+        } else if (event.type === 'error') {
+          showToast('操作被拒绝', event.error || '权限不足', null);
         }
       };
     }
@@ -1743,15 +1807,20 @@
 
       const humans = state.participants.filter(p => p.kind === 'human');
       const sel = document.getElementById('senderSelect');
-      sel.innerHTML = humans.map(h =>
-        `<option value="${h.id}" ${h.id === state.currentSenderId ? 'selected' : ''}>${escapeHtml(h.display_name)} (@${escapeHtml(h.handle)})</option>`
-      ).join('');
-      sel.onchange = () => {
-        state.currentSenderId = sel.value;
-        localStorage.setItem('agenthub_user_id', sel.value);
-        renderMessages();
-        loadTasks();
-      };
+      if (state.authMode === 'dev' || (state.currentUser && state.currentUser.is_admin)) {
+        sel.innerHTML = humans.map(h =>
+          `<option value="${h.id}" ${h.id === state.currentSenderId ? 'selected' : ''}>${escapeHtml(h.display_name)} (@${escapeHtml(h.handle)})</option>`
+        ).join('');
+        sel.onchange = () => {
+          if (state.authMode === 'password' && (!state.currentUser || !state.currentUser.is_admin)) return;
+          state.currentSenderId = sel.value;
+          localStorage.setItem('agenthub_user_id', sel.value);
+          renderMessages();
+          loadTasks();
+        };
+      } else {
+        sel.innerHTML = '';
+      }
     }
 
     function renderInspector() {
@@ -2333,6 +2402,61 @@
       if (res.ok) {
         state.currentSenderId = data.user.id;
         localStorage.setItem('agenthub_user_id', data.user.id);
+      }
+    }
+
+    function openAdminCreateUserModal() {
+      document.getElementById('adminCreateErrorBox').style.display = 'none';
+      document.getElementById('admNewHandle').value = '';
+      document.getElementById('admNewDisplayName').value = '';
+      document.getElementById('admNewPassword').value = '';
+      document.getElementById('admNewIsAdmin').checked = false;
+      document.getElementById('adminCreateFormWrap').style.display = 'block';
+      document.getElementById('adminCreateResultWrap').style.display = 'none';
+      document.getElementById('adminCreateUserModal').classList.add('open');
+    }
+
+    async function submitAdminCreateUser() {
+      const handle = document.getElementById('admNewHandle').value.trim();
+      const display_name = document.getElementById('admNewDisplayName').value.trim() || handle;
+      const password = document.getElementById('admNewPassword').value;
+      const is_admin = document.getElementById('admNewIsAdmin').checked;
+      const errBox = document.getElementById('adminCreateErrorBox');
+      errBox.style.display = 'none';
+      if (!handle || !password) {
+        errBox.textContent = '请填写账号 Handle 与初始密码';
+        errBox.style.display = 'block';
+        return;
+      }
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ handle, display_name, password, is_admin }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errBox.textContent = data.error || '创建账号失败';
+        errBox.style.display = 'block';
+        return;
+      }
+      const port = location.port || 8765;
+      const urlHint = (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && state.lanIp
+        ? `http://${state.lanIp}:${port}`
+        : location.origin;
+      document.getElementById('adminCreateSummary').textContent =
+        `访问地址: ${urlHint}\n账号 Handle: ${data.user.handle}\n显示名称: ${data.user.display_name}\n初始密码: ${password}`;
+      document.getElementById('adminCreateFormWrap').style.display = 'none';
+      document.getElementById('adminCreateResultWrap').style.display = 'block';
+    }
+
+    async function copyAdminCreatedSummary() {
+      const txt = document.getElementById('adminCreateSummary').textContent || '';
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast('已复制账号登录信息', '可发送给同事直接登录使用', null);
+      } catch (_) {
+        prompt('复制账号登录信息：', txt);
       }
     }
 
