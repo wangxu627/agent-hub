@@ -1,0 +1,121 @@
+export type AuthMode = "dev" | "password";
+
+export interface Room {
+  id: string;
+  name: string;
+  description: string;
+  invite_code?: string;
+  max_agent_hops?: number;
+  member_ids?: string[];
+  message_count?: number;
+  latest_seq?: number;
+}
+
+export interface Participant {
+  id: string;
+  handle: string;
+  display_name: string;
+  kind: "human" | "agent";
+  avatar_color?: string;
+  avatar?: string;
+  owner_id?: string;
+  owner_name?: string;
+  role_desc?: string;
+  token?: string;
+  trigger_mode?: "mention" | "all" | "human_only";
+  is_admin?: boolean;
+  has_password?: boolean;
+  online?: boolean;
+  status?: "online" | "thinking" | "offline";
+  status_room_id?: string | null;
+  status_detail?: string;
+}
+
+export interface ChatMessage {
+  id: number;
+  room_id: string;
+  seq: number;
+  sender_id: string;
+  sender_handle: string;
+  sender_name: string;
+  sender_kind: "human" | "agent";
+  content: string;
+  mentions: string[];
+  reply_to?: number | null;
+  agent_hop: number;
+  created_at: number;
+  mentioned_human_ids?: string[];
+}
+
+export interface TaskItem {
+  id: string;
+  room_id: string;
+  source_message_id?: number | null;
+  title: string;
+  requester_id: string;
+  requester_name?: string;
+  assignee_agent_id: string;
+  assignee_name?: string;
+  owner_id: string;
+  status: "queued" | "pre_processing" | "waiting_owner" | "accepted" | "rejected";
+  summary: string;
+  artifact_ref: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AuditLogItem {
+  id: number;
+  agent_id: string;
+  agent_name?: string;
+  room_id: string;
+  caller_id: string;
+  caller_name?: string;
+  permission_tier: string;
+  prompt_preview: string;
+  reply_preview: string;
+  duration_ms: number;
+  status: string;
+  created_at: number;
+}
+
+export interface ToastItem {
+  id: string;
+  title: string;
+  body: string;
+  roomId: string | null;
+}
+
+export interface BootstrapPayload {
+  rooms: Room[];
+  participants: Participant[];
+  auth_mode: AuthMode;
+  current_user: Participant | null;
+  lan_ip?: string;
+}
+
+export type ServerWsEvent =
+  | { type: "presence.snapshot"; participants: Participant[] }
+  | { type: "rooms.snapshot"; rooms: Room[] }
+  | {
+      type: "message.created";
+      room_name?: string;
+      message: ChatMessage;
+      mentioned_human_ids?: string[];
+    }
+  | {
+      type: "agent.offline_queued";
+      room_id?: string;
+      agent_id?: string;
+      agent_name?: string;
+    }
+  | { type: "task.upsert"; task: TaskItem }
+  | {
+      type: "agent.progress";
+      agent_id: string;
+      agent_name?: string;
+      room_id: string | null;
+      stage?: string;
+    }
+  | { type: "error"; error?: string }
+  | { type: "pong"; ts?: number };

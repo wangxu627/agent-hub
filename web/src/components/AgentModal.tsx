@@ -1,0 +1,302 @@
+import { useEffect, useState } from "react";
+import type { Participant } from "../types";
+import { api } from "../utils/api";
+import { avatarSvg, BOT_AVATAR_MAP, BOT_AVATARS } from "../utils/avatars";
+import { buildAgentCommands, detectDefaultToolKey, TOOL_LABELS } from "../utils/commands";
+
+interface AgentModalProps {
+  open: boolean;
+  initialAgent: Participant | null;
+  currentRoomId: string;
+  currentUser: Participant | undefined;
+  lanIp: string;
+  onClose: () => void;
+  onToast: (title: string, body: string) => void;
+}
+
+export function AgentModal({
+  open,
+  initialAgent,
+  currentRoomId,
+  currentUser,
+  lanIp,
+  onClose,
+  onToast,
+}: AgentModalProps) {
+  const [name, setName] = useState("");
+  const [desc, setDesc] = useState("");
+  const [mode, setMode] = useState("mention");
+  const [selectedAvatar, setSelectedAvatar] = useState("robot-blue");
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
+  const [resultAgent, setResultAgent] = useState<Participant | null>(null);
+  const [selectedTool, setSelectedTool] = useState("claude");
+  const [useLan, setUseLan] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setError("");
+    setAvatarPickerOpen(false);
+    setUseLan(false);
+    if (initialAgent) {
+      setResultAgent(initialAgent);
+      setSelectedTool(
+        detectDefaultToolKey(`${initialAgent.display_name} ${initialAgent.handle}`),
+      );
+    } else {
+      setResultAgent(null);
+      setName("");
+      setDesc("");
+      setMode("mention");
+      setSelectedAvatar("robot-blue");
+    }
+  }, [open, initialAgent]);
+
+  if (!open) return null;
+
+  const isLocalhost =
+    window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
+  const cmds = resultAgent ? buildAgentCommands(resultAgent, useLan, lanIp) : {};
+  const activeAvatar = BOT_AVATAR_MAP[selectedAvatar] || BOT_AVATARS[0];
+
+  const handleCreate = async () => {
+    setError("");
+    if (!name.trim()) {
+      setError("请填写 Bot 名称");
+      return;
+    }
+    try {
+      const res = await api.createAgent({
+        display_name: name.trim(),
+        owner_id: currentUser?.id || "user-owner",
+        role_desc: desc.trim(),
+        trigger_mode: mode,
+        avatar: selectedAvatar,
+        room_ids: [currentRoomId],
+      });
+      setResultAgent(res.agent);
+      setSelectedTool(detectDefaultToolKey(`${res.agent.display_name} ${res.agent.handle}`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "创建失败");
+    }
+  };
+
+  const copyCmd = async () => {
+    const cmd = cmds[selectedTool] || "";
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      onToast("已复制启动命令", "在终端粘贴运行即可让该 Agent 常驻在线");
+    } catch {
+      window.prompt("复制启动命令：", cmd);
+    }
+  };
+
+  return (
+    <>
+      <div id="agentModal" className="modal-backdrop open">
+        <div className="modal">
+          <h3 id="agentModalTitle">
+            {resultAgent
+              ? initialAgent
+                ? `${resultAgent.display_name} 接入命令`
+                : `${resultAgent.display_name} 注册成功`
+              : "在本群注册我的 Agent Bot"}
+          </h3>
+
+          {!resultAgent ? (
+            <div id="agentFormWrap">
+              {error && <div className="auth-error">{error}</div>}
+              <div className="field">
+                <label>归属用户（当前身份）</label>
+                <input
+                  disabled
+                  value={
+                    currentUser ? `${currentUser.display_name} (@${currentUser.handle})` : "我"
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>Bot 名称（群里 @ 时直接使用此名称，不可重名）</label>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="例如：我的Claude、代码审查助手"
+                />
+              </div>
+              <div className="field">
+                <label>选择头像（内置卡通机器人 / 卡通动物）</label>
+                <div className="avatar-dropdown">
+                  <button
+                    type="button"
+                    className="avatar-trigger"
+                    onClick={() => setAvatarPickerOpen(true)}
+                  >
+                    <span className="avatar-trigger-left">
+                      <span
+                        className="avatar-trigger-preview"
+                        dangerouslySetInnerHTML={{ __html: avatarSvg(activeAvatar.id) }}
+                      />
+                      <span className="avatar-trigger-meta">
+                        <span className="avatar-trigger-name">{activeAvatar.name}</span>
+                        <span className="avatar-trigger-group">
+                          {activeAvatar.group === "robot" ? "卡通机器人" : "卡通动物"} · 点击更换头像
+                        </span>
+                      </span>
+                    </span>
+                    <span className="avatar-trigger-caret">更换 ›</span>
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label>职责分工</label>
+                <input
+                  value={desc}
+                  onChange={(e) => setDesc(e.target.value)}
+                  placeholder="负责写代码、排查 Bug 与架构评审"
+                />
+              </div>
+              <div className="field">
+                <label>唤醒策略</label>
+                <select value={mode} onChange={(e) => setMode(e.target.value)}>
+                  <option value="mention">仅被 @ 提及时唤醒（推荐，最省 Token）</option>
+                  <option value="human_only">响应本群所有人类消息</option>
+                  <option value="all">监听本群全部消息</option>
+                </select>
+              </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ padding: "8px 16px" }}
+                  onClick={onClose}
+                >
+                  取消
+                </button>
+                <button type="button" className="btn-black" onClick={() => void handleCreate()}>
+                  注册到本群并生成接入命令
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div id="agentResultWrap">
+              <p
+                style={{
+                  fontSize: "13px",
+                  color: "var(--green)",
+                  fontWeight: 600,
+                  marginTop: 0,
+                }}
+              >
+                {initialAgent
+                  ? "选择对应工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）："
+                  : "注册成功！选择你要接入的工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）："}
+              </p>
+
+              {isLocalhost && lanIp && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "7px",
+                    fontSize: "12px",
+                    color: "var(--muted)",
+                    marginBottom: "9px",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={useLan}
+                    onChange={(e) => setUseLan(e.target.checked)}
+                  />
+                  <span>
+                    使用局域网地址 ({lanIp}) 生成命令（供局域网其他主机运行 Daemon）
+                  </span>
+                </label>
+              )}
+
+              <div className="tool-tabs">
+                {Object.keys(TOOL_LABELS).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`tool-tab ${k === selectedTool ? "active" : ""}`}
+                    onClick={() => setSelectedTool(k)}
+                  >
+                    {TOOL_LABELS[k]}
+                  </button>
+                ))}
+              </div>
+              <div className="code-box">{cmds[selectedTool] || ""}</div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ padding: "8px 14px" }}
+                  onClick={() => void copyCmd()}
+                >
+                  复制命令
+                </button>
+                <button type="button" className="btn-black" onClick={onClose}>
+                  完成
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {avatarPickerOpen && (
+        <div
+          id="avatarPickerModal"
+          className="modal-backdrop avatar-popup-backdrop open"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAvatarPickerOpen(false);
+          }}
+        >
+          <div className="avatar-popup">
+            <div className="avatar-popup-head">
+              <h4>选择 Bot 头像</h4>
+              <button
+                type="button"
+                className="avatar-popup-close"
+                onClick={() => setAvatarPickerOpen(false)}
+                title="关闭"
+              >
+                ×
+              </button>
+            </div>
+            <div className="avatar-picker-groups">
+              {(
+                [
+                  { key: "robot", title: "卡通机器人" },
+                  { key: "animal", title: "卡通动物" },
+                ] as const
+              ).map((g) => (
+                <div key={g.key} className="avatar-group">
+                  <div className="avatar-group-title">{g.title}</div>
+                  <div className="avatar-picker">
+                    {BOT_AVATARS.filter((a) => a.group === g.key).map((a) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={`avatar-option ${selectedAvatar === a.id ? "selected" : ""}`}
+                        title={a.name}
+                        onClick={() => {
+                          setSelectedAvatar(a.id);
+                          setAvatarPickerOpen(false);
+                        }}
+                        dangerouslySetInnerHTML={{ __html: avatarSvg(a.id) }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

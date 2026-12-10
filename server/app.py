@@ -361,7 +361,7 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     app["auth_mode"] = resolved_auth_mode
 
     web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web"))
-
+    web_dist_dir = os.path.join(web_dir, "dist")
     def _get_session_user(request: web.Request) -> Optional[Dict[str, Any]]:
         token = request.cookies.get(SESSION_COOKIE_NAME) or ""
         if not token:
@@ -400,8 +400,11 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         return target, None
 
     async def index(_: web.Request) -> web.Response:
-        with open(os.path.join(web_dir, "index.html"), "rb") as f:
+        dist_index = os.path.join(web_dist_dir, "index.html")
+        target = dist_index if os.path.isfile(dist_index) else os.path.join(web_dir, "index.html")
+        with open(target, "rb") as f:
             return web.Response(body=f.read(), content_type="text/html", charset="utf-8")
+
     async def get_bootstrap(request: web.Request) -> web.Response:
         rooms = db.list_rooms()
         participants = [hub.sanitize_participant(p) for p in db.list_participants()]
@@ -1087,6 +1090,9 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         return ws
 
     app.router.add_get("/", index)
+    assets_dir = os.path.join(web_dist_dir, "assets")
+    if os.path.isdir(assets_dir):
+        app.router.add_static("/assets", assets_dir)
     app.router.add_get("/api/bootstrap", get_bootstrap)
     app.router.add_post("/api/auth/register", auth_register)
     app.router.add_post("/api/auth/login", auth_login)
@@ -1142,6 +1148,12 @@ def _is_port_in_use(host: str, port: int) -> bool:
         s.settimeout(0.3)
         return s.connect_ex((check_host, port)) == 0
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="AgentHub Server")
     parser.add_argument("--host", default=os.environ.get("AGENTHUB_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("AGENTHUB_PORT", "8765")))
