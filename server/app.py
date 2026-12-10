@@ -399,9 +399,9 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
             return None, web.json_response({"error": "目标用户不存在"}, status=404)
         return target, None
 
-    async def index(_: web.Request) -> web.FileResponse:
-        return web.FileResponse(os.path.join(web_dir, "index.html"))
-
+    async def index(_: web.Request) -> web.Response:
+        with open(os.path.join(web_dir, "index.html"), "rb") as f:
+            return web.Response(body=f.read(), content_type="text/html", charset="utf-8")
     async def get_bootstrap(request: web.Request) -> web.Response:
         rooms = db.list_rooms()
         participants = [hub.sanitize_participant(p) for p in db.list_participants()]
