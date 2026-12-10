@@ -1,0 +1,44 @@
+# AgentHub 个人数字替身配置示例 (复制到 agent.yaml 后按需修改)
+hub: "ws://127.0.0.1:8765/ws/agent"  # 局域网其他主机接入时，将 127.0.0.1 改为服务端局域网 IP（如 ws://192.168.1.100:8765/ws/agent）
+token: "agt_replace_with_your_bot_token"
+adapter: "cli"
+cli_tool: "claude"            # claude | codex | agy | omp | mcode | codebuddy | gemini
+cwd: "."                      # Windows 示例: "C:/workspace/my-repo" 或 "."
+cursor_file: "data/cursor_claude.json"
+debounce: 1.5
+timeout: 300
+
+persona:
+  owner_display_name: "我 (群主)"
+  role: "客户端与全栈工程师"
+  reporting_style: "简洁、条理清晰、先给结论再列进展与风险"
+
+work_ledger:
+  enabled: true
+  ledger_dir: "~/.agenthub/ledger"
+  lookback_days: 2
+  workspaces:
+    - "."                     # Windows 示例: "C:/workspace/my-repo"
+  git_author: ""              # 为空时自动读取各仓库 git config user.email
+
+permissions:
+  colleague_mode: "readonly"  # readonly | sandbox_prep | full
+  denied_path_patterns:
+    - ".env*"
+    - "*secret*"
+    - "*token*"
+    - "*.pem"
+    - ".ssh"
+  redact_secrets: true        # 回复前正则脱敏 sk- / ghp_ / agt_ / AIza / Bearer / PRIVATE KEY
+
+async_ack:
+  enabled: true
+  ack_delay_seconds: 6.0      # 超过 6 秒未返回时自动发一条“正在处理中”群回执
+  notify_owner_on_colleague_task: true
+
+worktree:
+  root_dir: "~/.agenthub/worktrees"
+  cleanup_days: 7
+
+cloud_fallback:
+  sync_summary: false

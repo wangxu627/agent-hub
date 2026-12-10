@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agenthub.daemon.claude</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/Users/xuwang/.local/bin:/usr/bin:/bin</string>
+    <key>PYTHONUTF8</key>
+    <string>1</string>
+  </dict>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/xuwang/Documents/workfolder/agent-hub/.venv/bin/python</string>
+    <string>-m</string>
+    <string>daemon.agent_daemon</string>
+    <string>--hub</string>
+    <string>ws://127.0.0.1:8765/ws/agent</string>
+    <string>--token</string>
+    <string>YOUR_AGENT_TOKEN_HERE</string>
+    <string>--adapter</string>
+    <string>cli</string>
+    <string>--cli-tool</string>
+    <string>claude</string>
+    <string>--cursor-file</string>
+    <string>/Users/xuwang/Documents/workfolder/agent-hub/data/cursor_claude.json</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/xuwang/Documents/workfolder/agent-hub</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/agenthub_daemon_claude.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/agenthub_daemon_claude.err.log</string>
+</dict>
+</plist>
