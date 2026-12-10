@@ -23,6 +23,33 @@ except Exception:
 print(ip)
 ' 2>/dev/null || true)"
 
+
+if [ "${AGENTHUB_SKIP_WEB_BUILD:-0}" != "1" ] && [ -f "web/package.json" ]; then
+  if command -v npm >/dev/null 2>&1; then
+    if [ ! -d "web/node_modules" ]; then
+      echo "[AgentHub] Installing web dependencies (npm install)..."
+      (cd web && npm install)
+    fi
+    NEEDS_BUILD=0
+    if [ "${AGENTHUB_FORCE_WEB_BUILD:-0}" = "1" ] || [ ! -f "web/dist/index.html" ]; then
+      NEEDS_BUILD=1
+    elif find web/src web/index.html web/package.json web/tsconfig.json web/vite.config.ts -type f -newer web/dist/index.html 2>/dev/null | grep -q .; then
+      NEEDS_BUILD=1
+    fi
+    if [ "$NEEDS_BUILD" = "1" ]; then
+      echo "[AgentHub] Building web frontend (npm run build)..."
+      (cd web && npm run build)
+      echo "[AgentHub] Web build complete."
+    else
+      echo "[AgentHub] Web build up-to-date (web/dist)."
+    fi
+  elif [ ! -f "web/dist/index.html" ]; then
+    echo "[AgentHub] Error: npm not found and web/dist is missing." >&2
+    exit 1
+  else
+    echo "[AgentHub] npm not found; using prebuilt web/dist."
+  fi
+fi
 cleanup() {
   echo ""
   echo "[AgentHub] Stopping all processes..."

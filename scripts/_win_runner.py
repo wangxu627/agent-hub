@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import List
 
 
@@ -33,6 +35,78 @@ def detect_lan_ip() -> str:
     except Exception:
         pass
     return ""
+
+
+def _run_npm(web_dir: Path, npm_exe: str, args: List[str]) -> int:
+    if os.name == "nt":
+        cmd = ["cmd.exe", "/d", "/c", npm_exe, *args]
+    else:
+        cmd = [npm_exe, *args]
+    proc = subprocess.run(cmd, cwd=str(web_dir), check=False)
+    return int(proc.returncode or 0)
+
+
+def _web_needs_build(web_dir: Path) -> bool:
+    if os.environ.get("AGENTHUB_FORCE_WEB_BUILD", "0").strip() == "1":
+        return True
+    dist_index = web_dir / "dist" / "index.html"
+    if not dist_index.is_file():
+        return True
+    dist_mtime = dist_index.stat().st_mtime
+    watch_files = [
+        web_dir / "index.html",
+        web_dir / "package.json",
+        web_dir / "tsconfig.json",
+        web_dir / "vite.config.ts",
+    ]
+    src_dir = web_dir / "src"
+    if src_dir.is_dir():
+        watch_files.extend(p for p in src_dir.rglob("*") if p.is_file())
+    for p in watch_files:
+        try:
+            if p.is_file() and p.stat().st_mtime > dist_mtime:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def ensure_web_built(root_dir: Path) -> bool:
+    if os.environ.get("AGENTHUB_SKIP_WEB_BUILD", "0").strip() == "1":
+        return True
+    web_dir = root_dir / "web"
+    pkg_json = web_dir / "package.json"
+    if not pkg_json.is_file():
+        return True
+
+    dist_index = web_dir / "dist" / "index.html"
+    npm_exe = shutil.which("npm")
+    if not npm_exe:
+        if dist_index.is_file():
+            print("[AgentHub] npm not found; using prebuilt web/dist.", flush=True)
+            return True
+        print(
+            "[AgentHub] Error: npm not found and web/dist is missing. Install Node.js or build web/ first.",
+            file=sys.stderr,
+        )
+        return False
+
+    node_modules = web_dir / "node_modules"
+    if not node_modules.is_dir():
+        print("[AgentHub] Installing web dependencies (npm install)...", flush=True)
+        if _run_npm(web_dir, npm_exe, ["install"]) != 0:
+            print("[AgentHub] Error: npm install failed in web/.", file=sys.stderr)
+            return False
+
+    if _web_needs_build(web_dir):
+        print("[AgentHub] Building web frontend (npm run build)...", flush=True)
+        if _run_npm(web_dir, npm_exe, ["run", "build"]) != 0:
+            print("[AgentHub] Error: web build failed.", file=sys.stderr)
+            return False
+        print("[AgentHub] Web build complete.", flush=True)
+    else:
+        print("[AgentHub] Web build up-to-date (web/dist).", flush=True)
+    return True
 
 def terminate_all(procs: List[subprocess.Popen[bytes]]) -> None:
     for p in procs:
@@ -69,6 +143,10 @@ def main() -> int:
     lan_ip = detect_lan_ip()
     with_demo = os.environ.get("AGENTHUB_NO_DEMO", "0").strip() != "1"
     py = sys.executable
+    root_dir = Path(__file__).resolve().parent.parent
+    if not ensure_web_built(root_dir):
+        return 1
+
 
     if is_port_in_use(host, port):
         print(
