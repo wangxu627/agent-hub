@@ -289,6 +289,24 @@ def test_admin_account_creation_and_identity_switch_restriction(tmp_path: Path) 
                 assert r_adm_switch.status == 201
                 msg_switched = (await r_adm_switch.json())["message"]
                 assert msg_switched["sender_id"] == bob_user["id"]
+
+                # Admin sets password for seeded legacy user-alice (previously has_password=False)
+                r_bob_setpw = await bob_client.post("/api/admin/users/user-alice/password", json={"password": "alice123"})
+                assert r_bob_setpw.status == 403
+
+                r_adm_setpw = await admin_client.post("/api/admin/users/user-alice/password", json={"password": "alice123"})
+                assert r_adm_setpw.status == 200
+                assert (await r_adm_setpw.json())["user"]["has_password"] is True
+
+                # Alice can now log in with the admin-assigned password
+                alice_client = TestClient(server)
+                await alice_client.start_server()
+                try:
+                    r_alice_login = await alice_client.post("/api/auth/login", json={"handle": "alice", "password": "alice123"})
+                    assert r_alice_login.status == 200
+                    assert (await r_alice_login.json())["user"]["id"] == "user-alice"
+                finally:
+                    await alice_client.close()
             finally:
                 await admin_client.close()
                 await bob_client.close()

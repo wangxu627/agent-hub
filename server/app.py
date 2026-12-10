@@ -66,8 +66,10 @@ class ChatHub:
 
     def sanitize_participant(self, p: Dict[str, Any], include_token: bool = False) -> Dict[str, Any]:
         item = dict(p)
-        item.pop("password_hash", None)
+        raw_pw_hash = item.pop("password_hash", None)
         item["is_admin"] = bool(item.get("is_admin"))
+        if item["kind"] == "human":
+            item["has_password"] = bool((raw_pw_hash or "").strip())
         if not include_token:
             item.pop("token", None)
         if item["kind"] == "agent":
@@ -83,7 +85,6 @@ class ChatHub:
             item["online"] = True
             item["status"] = "online"
         return item
-
     async def broadcast_to_users(self, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, ensure_ascii=False)
         dead: List[web.WebSocketResponse] = []
@@ -526,6 +527,25 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         await hub.broadcast_presence()
         await hub.broadcast_rooms()
         return web.json_response({"user": hub.sanitize_participant(created)}, status=201)
+
+    async def admin_set_user_password(request: web.Request) -> web.Response:
+        user, err_resp = _require_password_user(request)
+        if err_resp:
+            return err_resp
+        if resolved_auth_mode == "password" and (not user or not user.get("is_admin")):
+            return web.json_response({"error": "仅管理员可以设置他人密码"}, status=403)
+        target_id = request.match_info["user_id"]
+        target = db.get_participant_by_id(target_id)
+        if not target or target["kind"] != "human":
+            return web.json_response({"error": "用户不存在"}, status=404)
+        data = await request.json()
+        password = str(data.get("password") or "")
+        if len(password) < 4:
+            return web.json_response({"error": "密码长度至少为 4 位"}, status=400)
+        db.set_human_password(target_id, password)
+        updated = db.get_participant_by_id(target_id)
+        await hub.broadcast_presence()
+        return web.json_response({"ok": True, "user": hub.sanitize_participant(updated)})  # type: ignore[arg-type]
     async def list_room_messages(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
         after_seq = int(request.query.get("after_seq", "0"))
@@ -1052,6 +1072,7 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     app.router.add_delete("/api/rooms/{room_id}/members/{participant_id}", remove_room_member)
     app.router.add_post("/api/rooms/{room_id}/messages", post_message)
     app.router.add_post("/api/agents", create_agent)
+    app.router.add_post("/api/admin/users/{user_id}/password", admin_set_user_password)
     app.router.add_get("/api/agents/{agent_id}", get_agent_detail)
     app.router.add_patch("/api/agents/{agent_id}", update_agent)
     app.router.add_delete("/api/agents/{agent_id}", delete_agent)
