@@ -16,6 +16,7 @@ from daemon.agent_daemon import (
     CLIAdapter,
     PersistentAgentDaemon,
     RoomSessionStore,
+    normalize_hub_ws_url,
     parse_args_with_config,
     redact_sensitive_text,
     resolve_permission_tier,
@@ -273,3 +274,8 @@ def test_cli_adapter_colleague_vs_owner_runtime(tmp_path: Path, capsys: pytest.C
     assert "owner 全权限模式" in recorded_calls[1]["prompt"]
     assert store.get("general", permission_tier="colleague")["session_id"] == "sid-colleague"
     assert store.get("general", permission_tier="owner")["session_id"] == "sid-owner"
+
+
+def test_normalize_hub_ws_url_for_lan_and_wildcard() -> None:
+    assert normalize_hub_ws_url("ws://0.0.0.0:8765/ws/agent") == "ws://127.0.0.1:8765/ws/agent"
+    assert normalize_hub_ws_url("ws://192.168.1.50:8765/ws/agent") == "ws://192.168.1.50:8765/ws/agent"

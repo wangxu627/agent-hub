@@ -390,9 +390,9 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
                 "participants": participants,
                 "auth_mode": resolved_auth_mode,
                 "current_user": hub.sanitize_participant(current_user) if current_user else None,
+                "lan_ip": _detect_lan_ip() or "",
             }
         )
-
     async def auth_register(request: web.Request) -> web.Response:
         data = await request.json()
         handle = (data.get("handle") or "").strip()
@@ -985,13 +985,29 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     return app
 
 
+def _detect_lan_ip() -> Optional[str]:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return None
+
+
 def _is_port_in_use(host: str, port: int) -> bool:
     check_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.3)
         return s.connect_ex((check_host, port)) == 0
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="AgentHub Server")
     parser.add_argument("--host", default=os.environ.get("AGENTHUB_HOST", "0.0.0.0"))
@@ -1015,7 +1031,13 @@ def main() -> None:
 
     app = create_app(db_path=args.db)
     display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    lan_ip = _detect_lan_ip() if args.host == "0.0.0.0" else None
     print(f"[AgentHub] Running at http://{display_host}:{args.port} (bind={args.host}, DB={args.db})", flush=True)
+    if lan_ip:
+        print(
+            f"[AgentHub] LAN URL: http://{lan_ip}:{args.port} | Daemon WS: ws://{lan_ip}:{args.port}/ws/agent",
+            flush=True,
+        )
     try:
         web.run_app(app, host=args.host, port=args.port, print=None)
     except OSError as exc:

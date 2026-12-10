@@ -1,5 +1,4 @@
-"""Windows process supervisor for AgentHub demo (ensures clean Ctrl+C shutdown)."""
-
+"""Windows process supervisor for AgentHub server (ensures clean Ctrl+C shutdown)."""
 from __future__ import annotations
 
 import os
@@ -12,10 +11,28 @@ from typing import List
 
 
 def is_port_in_use(host: str, port: int) -> bool:
+    check_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
-        return s.connect_ex((host, port)) == 0
+        return s.connect_ex((check_host, port)) == 0
 
+
+def detect_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return ""
 
 def terminate_all(procs: List[subprocess.Popen[bytes]]) -> None:
     for p in procs:
@@ -46,15 +63,18 @@ def terminate_all(procs: List[subprocess.Popen[bytes]]) -> None:
                     pass
 
 def main() -> int:
-    host = os.environ.get("AGENTHUB_HOST", "127.0.0.1")
+    host = os.environ.get("AGENTHUB_HOST", "0.0.0.0").strip() or "0.0.0.0"
     port = int(os.environ.get("AGENTHUB_PORT", "8765"))
+    connect_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    lan_ip = detect_lan_ip()
+    with_demo = os.environ.get("AGENTHUB_NO_DEMO", "0").strip() != "1"
     py = sys.executable
 
     if is_port_in_use(host, port):
         print(
-            f"[AgentHub] Error: {host}:{port} is already in use.\n"
+            f"[AgentHub] Error: {connect_host}:{port} is already in use.\n"
             f"  - If a previous AgentHub instance is still running, stop it first.\n"
-            f"  - Or set a different port: set AGENTHUB_PORT=8766 && scripts\\start_demo.cmd",
+            f"  - Or set a different port: set AGENTHUB_PORT=8766 && scripts\\start_server.cmd",
             file=sys.stderr,
         )
         return 1
@@ -71,8 +91,8 @@ def main() -> int:
         signal.signal(signal.SIGTERM, handle_sig)
 
     try:
-        print(f"[1/3] Starting AgentHub server at http://{host}:{port} ...")
-        hub_proc = subprocess.Popen([py, "-m", "server.app"])
+        print(f"[AgentHub] Starting server on {host}:{port} ...")
+        hub_proc = subprocess.Popen([py, "-m", "server.app", "--host", host, "--port", str(port)])
         procs.append(hub_proc)
 
         for _ in range(40):
@@ -83,58 +103,63 @@ def main() -> int:
                 break
             time.sleep(0.2)
 
-        ws_url = f"ws://{host}:{port}/ws/agent"
+        ws_url = f"ws://{connect_host}:{port}/ws/agent"
 
-        print("[2/3] Starting persistent @architect daemon (zero-polling WebSocket)...")
-        procs.append(
-            subprocess.Popen(
-                [
-                    py,
-                    "-m",
-                    "daemon.agent_daemon",
-                    "--hub",
-                    ws_url,
-                    "--token",
-                    "dev-token-architect",
-                    "--adapter",
-                    "demo",
-                    "--persona",
-                    "architect",
-                    "--auto-handoff",
-                    "--cursor-file",
-                    os.path.join("data", "cursor_architect.json"),
-                ]
+        if with_demo:
+            print("[AgentHub] Starting built-in @architect daemon (zero-polling WebSocket)...")
+            procs.append(
+                subprocess.Popen(
+                    [
+                        py,
+                        "-m",
+                        "daemon.agent_daemon",
+                        "--hub",
+                        ws_url,
+                        "--token",
+                        "dev-token-architect",
+                        "--adapter",
+                        "demo",
+                        "--persona",
+                        "architect",
+                        "--auto-handoff",
+                        "--cursor-file",
+                        os.path.join("data", "cursor_architect.json"),
+                    ]
+                )
             )
-        )
 
-        print("[3/3] Starting persistent @reviewer daemon (zero-polling WebSocket)...")
-        procs.append(
-            subprocess.Popen(
-                [
-                    py,
-                    "-m",
-                    "daemon.agent_daemon",
-                    "--hub",
-                    ws_url,
-                    "--token",
-                    "dev-token-reviewer",
-                    "--adapter",
-                    "demo",
-                    "--persona",
-                    "reviewer",
-                    "--cursor-file",
-                    os.path.join("data", "cursor_reviewer.json"),
-                ]
+            print("[AgentHub] Starting built-in @reviewer daemon (zero-polling WebSocket)...")
+            procs.append(
+                subprocess.Popen(
+                    [
+                        py,
+                        "-m",
+                        "daemon.agent_daemon",
+                        "--hub",
+                        ws_url,
+                        "--token",
+                        "dev-token-reviewer",
+                        "--adapter",
+                        "demo",
+                        "--persona",
+                        "reviewer",
+                        "--cursor-file",
+                        os.path.join("data", "cursor_reviewer.json"),
+                    ]
+                )
             )
-        )
 
         print()
         print("============================================================")
-        print(f"  AgentHub 已启动! 打开浏览器访问: http://{host}:{port}")
+        print(f"  AgentHub Server 已启动 (bind={host}:{port})")
+        print(f"  本机访问:   http://{connect_host}:{port}")
+        if lan_ip and host == "0.0.0.0":
+            print(f"  局域网访问: http://{lan_ip}:{port}")
+            print(f"  局域网 Daemon 接入: ws://{lan_ip}:{port}/ws/agent")
         print("  内置成员: 我(@me), Alice(@alice), @architect, @reviewer")
+        print("  (如只需纯服务端，可设 set AGENTHUB_NO_DEMO=1)")
         print("  按 Ctrl+C 停止全部进程")
         print("============================================================")
-
         while not stop_requested:
             for p in procs:
                 if p.poll() is not None:

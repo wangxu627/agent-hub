@@ -1,5 +1,5 @@
 # AgentHub 个人数字替身配置示例 (复制到 agent.yaml 后按需修改)
-hub: "ws://127.0.0.1:8765/ws/agent"
+hub: "ws://127.0.0.1:8765/ws/agent"  # 局域网其他主机接入时，将 127.0.0.1 改为服务端局域网 IP（如 ws://192.168.1.100:8765/ws/agent）
 token: "agt_replace_with_your_bot_token"
 adapter: "cli"
 cli_tool: "claude"            # claude | codex | agy | omp | mcode | codebuddy | gemini

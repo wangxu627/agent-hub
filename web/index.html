@@ -686,6 +686,10 @@
 
       <div id="agentResultWrap" style="display:none;">
         <p id="agentResultHint" style="font-size:13px;color:var(--green);font-weight:600;margin-top:0;">注册成功！选择你要接入的工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）：</p>
+        <label id="lanCmdToggleWrap" style="display:none;align-items:center;gap:7px;font-size:12px;color:var(--muted);margin-bottom:9px;cursor:pointer;">
+          <input type="checkbox" id="useLanUrlChk" onchange="refreshDisplayedAgentCommands()" />
+          <span id="lanCmdToggleText">使用局域网地址接入（供其他主机运行 Daemon）</span>
+        </label>
         <div id="toolTabs" class="tool-tabs"></div>
         <div id="cmdDisplay" class="code-box"></div>
         <div class="modal-actions">
@@ -1599,7 +1603,7 @@
         state.participants = data.participants;
         state.authMode = data.auth_mode || 'dev';
         state.currentUser = data.current_user || null;
-
+        state.lanIp = data.lan_ip || '';
         if (state.authMode === 'password') {
           syncAuthUI();
           if (!state.currentUser) {
@@ -2025,8 +2029,12 @@
       });
     }
 
-    function buildAgentCommands(agent) {
-      const wsHost = location.hostname === 'localhost' ? `127.0.0.1:${location.port || 8765}` : location.host;
+    function buildAgentCommands(agent, useLan = false) {
+      const port = location.port || 8765;
+      let wsHost = location.hostname === 'localhost' ? `127.0.0.1:${port}` : location.host;
+      if (useLan && state.lanIp) {
+        wsHost = `${state.lanIp}:${port}`;
+      }
       const wsUrl = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${wsHost}/ws/agent`;
       const tok = agent.token;
       const cursor = `data/cursor_${agent.handle}.json`;
@@ -2115,15 +2123,41 @@
       document.getElementById('agentModal').classList.add('open');
     }
 
+    function _prepareAgentCmdModal(ag) {
+      state.lastAgentForCmd = ag;
+      const isLocalhost = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+      const wrap = document.getElementById('lanCmdToggleWrap');
+      const chk = document.getElementById('useLanUrlChk');
+      const txt = document.getElementById('lanCmdToggleText');
+      if (wrap && chk && txt) {
+        if (isLocalhost && state.lanIp) {
+          wrap.style.display = 'flex';
+          txt.textContent = `使用局域网地址 (${state.lanIp}) 生成命令（供局域网其他主机运行 Daemon）`;
+        } else {
+          wrap.style.display = 'none';
+          chk.checked = false;
+        }
+      }
+      const useLan = Boolean(chk && chk.checked);
+      state.generatedCmds = buildAgentCommands(ag, useLan);
+      state.selectedToolKey = detectDefaultToolKey(ag.display_name + ' ' + ag.handle);
+      renderToolCommandTabs();
+    }
+
+    function refreshDisplayedAgentCommands() {
+      if (!state.lastAgentForCmd) return;
+      const chk = document.getElementById('useLanUrlChk');
+      state.generatedCmds = buildAgentCommands(state.lastAgentForCmd, Boolean(chk && chk.checked));
+      renderToolCommandTabs();
+    }
+
     async function showAgentCommand(agentId) {
       try {
         const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`);
         const data = await res.json();
         if (!res.ok) return alert(data.error || '获取命令失败（请重启服务端以启用该接口）');
         const ag = data.agent;
-        state.generatedCmds = buildAgentCommands(ag);
-        state.selectedToolKey = detectDefaultToolKey(ag.display_name + ' ' + ag.handle);
-        renderToolCommandTabs();
+        _prepareAgentCmdModal(ag);
         document.getElementById('agentModalTitle').textContent = `${ag.display_name} 接入命令`;
         document.getElementById('agentResultHint').textContent = '选择对应工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）：';
         document.getElementById('agentFormWrap').style.display = 'none';
@@ -2263,10 +2297,7 @@
 
       document.getElementById('agName').value = '';
       document.getElementById('agDesc').value = '';
-      state.generatedCmds = buildAgentCommands(data.agent);
-      state.selectedToolKey = detectDefaultToolKey(data.agent.display_name + ' ' + data.agent.handle);
-      renderToolCommandTabs();
-
+      _prepareAgentCmdModal(data.agent);
       document.getElementById('agentModalTitle').textContent = `${data.agent.display_name} 注册成功`;
       document.getElementById('agentResultHint').textContent = '注册成功！选择你要接入的工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）：';
       document.getElementById('agentFormWrap').style.display = 'none';

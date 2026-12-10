@@ -1143,6 +1143,16 @@ class GeminiAPIAdapter(BaseAdapter):
                 parts = data["candidates"][0]["content"]["parts"]
                 return "".join(p.get("text", "") for p in parts).strip()
 
+def normalize_hub_ws_url(hub_ws_url: str) -> str:
+    """Replace unconnectable wildcard 0.0.0.0 bind address with 127.0.0.1 when dialing locally."""
+    parsed = urlparse(hub_ws_url.strip())
+    if parsed.hostname == "0.0.0.0":
+        port_part = f":{parsed.port}" if parsed.port else ""
+        netloc = f"127.0.0.1{port_part}"
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    return hub_ws_url.strip()
+
+
 class PersistentAgentDaemon:
     def __init__(
         self,
@@ -1157,7 +1167,7 @@ class PersistentAgentDaemon:
         work_ledger_cfg: Optional[Dict[str, Any]] = None,
         cloud_fallback_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.hub_ws_url = hub_ws_url
+        self.hub_ws_url = normalize_hub_ws_url(hub_ws_url)
         self.token = token
         self.adapter = adapter
         self.cursor_file = cursor_file

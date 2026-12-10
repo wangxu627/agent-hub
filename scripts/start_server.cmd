@@ -8,7 +8,7 @@ set "PYTHONIOENCODING=utf-8"
 set "ROOT_DIR=%~dp0.."
 pushd "%ROOT_DIR%" >nul
 
-if "%AGENTHUB_HOST%"=="" set "AGENTHUB_HOST=127.0.0.1"
+if "%AGENTHUB_HOST%"=="" set "AGENTHUB_HOST=0.0.0.0"
 if "%AGENTHUB_PORT%"=="" set "AGENTHUB_PORT=8765"
 
 set "PY_EXE="
