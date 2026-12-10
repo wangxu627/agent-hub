@@ -19,7 +19,16 @@ def is_port_in_use(host: str, port: int) -> bool:
 
 def terminate_all(procs: List[subprocess.Popen[bytes]]) -> None:
     for p in procs:
-        if p.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                    capture_output=True,
+                    check=False,
+                )
+            except Exception:
+                pass
+        elif p.poll() is None:
             try:
                 p.terminate()
             except Exception:
@@ -35,7 +44,6 @@ def terminate_all(procs: List[subprocess.Popen[bytes]]) -> None:
                     p.kill()
                 except Exception:
                     pass
-
 
 def main() -> int:
     host = os.environ.get("AGENTHUB_HOST", "127.0.0.1")

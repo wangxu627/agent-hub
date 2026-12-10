@@ -143,6 +143,13 @@ class Database:
             );
 
             CREATE INDEX IF NOT EXISTS idx_audit_agent_created ON agent_audit_logs(agent_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_summaries (
+                agent_id TEXT PRIMARY KEY,
+                summary TEXT DEFAULT '',
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (agent_id) REFERENCES participants(id) ON DELETE CASCADE
+            );
             """
         )
         room_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(rooms)").fetchall()}
@@ -889,3 +896,26 @@ class Database:
                 (lim,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------- Agent Offline Summary Cache (Phase 3.3) ----------
+
+    def set_agent_summary(self, agent_id: str, summary: str) -> Dict[str, Any]:
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT INTO agent_summaries (agent_id, summary, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                summary = excluded.summary,
+                updated_at = excluded.updated_at
+            """,
+            (agent_id, summary, now),
+        )
+        self.conn.commit()
+        return {"agent_id": agent_id, "summary": summary, "updated_at": now}
+
+    def get_agent_summary(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            "SELECT * FROM agent_summaries WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        return dict(row) if row else None

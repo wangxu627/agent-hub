@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import errno
 import json
 import os
@@ -14,13 +15,16 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 from .db import Database
 
 MENTION_RE = re.compile(r"@([^\s@，。！？,.:;!?()（）]+)")
 AVATAR_KEY_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
-
+OFFLINE_WRITE_INTENT_RE = re.compile(
+    r"(修复|修改|重构|实现|写入|删除|创建|补丁|改代码|\bfix\b|\bpatch\b|\brefactor\b|\bimplement\b|\bwrite\b|\bedit\b|\bdelete\b|\bcommit\b|\bpush\b)",
+    re.IGNORECASE,
+)
 
 @dataclass
 class AgentSession:
@@ -31,8 +35,8 @@ class AgentSession:
     last_heartbeat: float = field(default_factory=time.time)
     status: str = "online"  # online | thinking
     status_room_id: Optional[str] = None
+    status_detail: str = ""
     adapter_name: str = "unknown"
-
 
 class ChatHub:
     """Central real-time message router, membership manager & presence broker."""
@@ -70,6 +74,7 @@ class ChatHub:
             item["online"] = sess is not None
             item["status"] = sess.status if sess else "offline"
             item["status_room_id"] = sess.status_room_id if sess else None
+            item["status_detail"] = sess.status_detail if sess else ""
             item["connected_at"] = sess.connected_at if sess else None
             item["last_heartbeat"] = sess.last_heartbeat if sess else None
             item["adapter_name"] = sess.adapter_name if sess else None
@@ -233,11 +238,86 @@ class ChatHub:
                     "agent_name": off_ag["display_name"],
                 }
             )
+            self._maybe_spawn_offline_fallback(room_id, off_ag, msg)
         print(
             f"[Hub] #{room_id} seq={msg['seq']} @{sender['handle']}: {content[:60]!r} -> pushed={triggered}",
             flush=True,
         )
         return msg
+
+    def _maybe_spawn_offline_fallback(
+        self,
+        room_id: str,
+        agent: Dict[str, Any],
+        trigger_msg: Dict[str, Any],
+    ) -> None:
+        api_key = (os.environ.get("FALLBACK_LLM_API_KEY") or "").strip()
+        if not api_key:
+            return
+        if trigger_msg.get("sender_kind") == "agent":
+            return
+        if OFFLINE_WRITE_INTENT_RE.search(trigger_msg.get("content") or ""):
+            # Write / code-modification requests stay queued in cursor for local daemon replay
+            return
+        summary_row = self.db.get_agent_summary(agent["id"])
+        if not summary_row or not (summary_row.get("summary") or "").strip():
+            return
+        asyncio.create_task(
+            self._run_offline_fallback_reply(room_id, agent, trigger_msg, summary_row["summary"])
+        )
+
+    async def _run_offline_fallback_reply(
+        self,
+        room_id: str,
+        agent: Dict[str, Any],
+        trigger_msg: Dict[str, Any],
+        summary_text: str,
+    ) -> None:
+        api_key = (os.environ.get("FALLBACK_LLM_API_KEY") or "").strip()
+        if not api_key:
+            return
+        base_url = (os.environ.get("FALLBACK_LLM_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        model = (os.environ.get("FALLBACK_LLM_MODEL") or "gpt-4o-mini").strip()
+        sys_prompt = (
+            f"你是「{agent['display_name']}」的离线只读云端摘要代答助手。"
+            "当前主人电脑离线，请仅基于以下已脱敏的工作账本摘要回答咨询问题；"
+            "切勿编造摘要中不存在的细节，也不要声称已修改任何本地文件。"
+        )
+        user_prompt = (
+            f"[已同步工作摘要]\n{summary_text[:3500]}\n\n"
+            f"[来自 {trigger_msg.get('sender_name')} 的咨询]\n{trigger_msg.get('content')}"
+        )
+        try:
+            async with ClientSession() as session:
+                async with session.post(
+                    f"{base_url}/chat/completions",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    },
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": 0.3,
+                    },
+                    timeout=ClientTimeout(total=30.0),
+                ) as resp:
+                    if resp.status >= 400:
+                        return
+                    data = await resp.json()
+                    answer = (data["choices"][0]["message"]["content"] or "").strip()
+                    if answer:
+                        await self.publish_message(
+                            room_id=room_id,
+                            sender=agent,
+                            content=f"[离线摘要代答]\n{answer}",
+                            reply_to=trigger_msg.get("id"),
+                        )
+        except Exception as exc:
+            print(f"[Hub] Offline fallback error for @{agent['handle']}: {exc}", file=sys.stderr, flush=True)
     async def replay_missed_messages(
         self, agent: Dict[str, Any], client_cursors: Dict[str, int]
     ) -> int:
@@ -581,6 +661,28 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         await hub.broadcast_presence()
         return web.json_response({"agent": hub.sanitize_participant(updated)})
 
+    async def put_agent_summary(request: web.Request) -> web.Response:
+        agent_id = request.match_info["agent_id"]
+        agent = db.get_participant_by_id(agent_id)
+        if not agent or agent["kind"] != "agent":
+            return web.json_response({"error": "agent not found"}, status=404)
+
+        auth_header = request.headers.get("Authorization", "")
+        bearer = auth_header.removeprefix("Bearer ").strip() if auth_header.startswith("Bearer ") else ""
+        token_ok = bool(bearer and agent.get("token") and bearer == agent.get("token"))
+
+        if not token_ok:
+            user, err_resp = _require_password_user(request)
+            if err_resp:
+                return err_resp
+            if user and agent.get("owner_id") != user["id"]:
+                return web.json_response({"error": "无权更新他人 Bot 摘要"}, status=403)
+
+        data = await request.json()
+        summary = str(data.get("summary") or "").strip()
+        record = db.set_agent_summary(agent_id, summary)
+        return web.json_response({"agent_summary": record})
+
     async def post_message(request: web.Request) -> web.Response:
         user, err_resp = _require_password_user(request)
         if err_resp:
@@ -783,7 +885,24 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
                 elif etype == "agent.status":
                     session.status = event.get("status", "online")
                     session.status_room_id = event.get("room_id")
+                    if session.status != "thinking":
+                        session.status_detail = ""
                     await hub.broadcast_presence()
+                elif etype == "agent.progress":
+                    room_id = event.get("room_id")
+                    stage = str(event.get("stage") or "").strip()
+                    session.status = "thinking"
+                    session.status_room_id = room_id
+                    session.status_detail = stage
+                    await hub.broadcast_to_users(
+                        {
+                            "type": "agent.progress",
+                            "agent_id": agent["id"],
+                            "agent_name": agent["display_name"],
+                            "room_id": room_id,
+                            "stage": stage,
+                        }
+                    )
                 elif etype == "message.ack":
                     room_id = event.get("room_id")
                     seq = int(event.get("seq", 0))
@@ -855,6 +974,7 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     app.router.add_get("/api/agents/{agent_id}", get_agent_detail)
     app.router.add_patch("/api/agents/{agent_id}", update_agent)
     app.router.add_delete("/api/agents/{agent_id}", delete_agent)
+    app.router.add_put("/api/agents/{agent_id}/summary", put_agent_summary)
     app.router.add_post("/api/users", create_human)
     app.router.add_get("/api/tasks", list_tasks_handler)
     app.router.add_post("/api/tasks", create_task_handler)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,12 +26,13 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse, urlunparse
 
 import aiohttp
 
 from .work_ledger import collect_work_ledger, load_recent_ledger_context, load_yaml_config
-
+from .worktree_manager import WorktreeManager, is_preprocessing_task
 # Ready-to-use presets for popular coding / agent CLIs.
 # All presets include headless auto-approve / bypass-permissions flags so agents execute autonomously without blocking for human confirmation.
 # Omitting "{prompt}" pipes the formatted prompt via stdin; including "{prompt}" passes it as a CLI argument.
@@ -365,6 +367,7 @@ class BaseAdapter:
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
         caller: Optional[Dict[str, Any]] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
         raise NotImplementedError
 
@@ -383,7 +386,10 @@ class DemoAdapter(BaseAdapter):
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
         caller: Optional[Dict[str, Any]] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
+        if progress_cb:
+            await progress_cb("正在分析上下文并起草回复...")
         await asyncio.sleep(0.5)
         triggers = batch_messages if batch_messages else [message]
         text = " / ".join(m["content"] for m in triggers)
@@ -427,6 +433,7 @@ class CLIAdapter(BaseAdapter):
         denied_path_patterns: Optional[List[str]] = None,
         persona: Optional[Dict[str, Any]] = None,
         work_ledger_cfg: Optional[Dict[str, Any]] = None,
+        worktree_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.cmd_template = cmd_template.strip()
         self.custom_cmd = (custom_cmd or "").strip()
@@ -440,6 +447,8 @@ class CLIAdapter(BaseAdapter):
         )
         self.persona = persona
         self.work_ledger_cfg = work_ledger_cfg or {}
+        self.worktree_cfg = worktree_cfg or {}
+        self.last_artifact_ref: str = ""
 
         parts = self._split_cmd(self.cmd_template)
         first = parts[0] if parts else "cli"
@@ -460,6 +469,8 @@ class CLIAdapter(BaseAdapter):
             if "exec" in parts and "--json" not in parts and "resume" not in parts:
                 return "codex_jsonl"
         return None
+
+    @staticmethod
     def _split_cmd(cmd_template: str) -> List[str]:
         parts = shlex.split(cmd_template, posix=(os.name != "nt"))
         return [p.strip("\"'") if (len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"')) else p for p in parts]
@@ -505,6 +516,7 @@ class CLIAdapter(BaseAdapter):
         stdin_bytes: Optional[bytes],
         env: Dict[str, str],
         cwd_override: Optional[str] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Tuple[int, str, str]:
         args = [resolved_exe, *extra_args]
         if os.name == "nt":
@@ -522,19 +534,68 @@ class CLIAdapter(BaseAdapter):
             cwd=cwd_override or self.cwd,
             env=env,
         )
+
+        if progress_cb is None:
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=self.timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return -1, "", f"TIMEOUT:{self.timeout:.0f}s"
+            return (
+                int(proc.returncode or 0),
+                stdout.decode("utf-8", errors="replace").strip(),
+                stderr.decode("utf-8", errors="replace").strip(),
+            )
+
+        async def _write_stdin() -> None:
+            if proc.stdin is None:
+                return
+            if stdin_bytes is not None:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+            proc.stdin.close()
+
+        async def _read_stdout() -> bytes:
+            if proc.stdout is None:
+                return b""
+            return await proc.stdout.read()
+
+        async def _read_stderr_stream() -> bytes:
+            if proc.stderr is None:
+                return b""
+            chunks: List[bytes] = []
+            last_emit = 0.0
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                chunks.append(line)
+                decoded = line.decode("utf-8", errors="replace").strip()
+                now = time.monotonic()
+                if decoded and (now - last_emit) >= 0.6:
+                    last_emit = now
+                    try:
+                        await progress_cb(redact_sensitive_text(decoded)[:140])
+                    except Exception:
+                        pass
+            return b"".join(chunks)
+
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=self.timeout)
+            _, stdout_b, stderr_b, rc = await asyncio.wait_for(
+                asyncio.gather(_write_stdin(), _read_stdout(), _read_stderr_stream(), proc.wait()),
+                timeout=self.timeout,
+            )
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
             return -1, "", f"TIMEOUT:{self.timeout:.0f}s"
 
         return (
-            int(proc.returncode or 0),
-            stdout.decode("utf-8", errors="replace").strip(),
-            stderr.decode("utf-8", errors="replace").strip(),
+            int(rc or 0),
+            stdout_b.decode("utf-8", errors="replace").strip(),
+            stderr_b.decode("utf-8", errors="replace").strip(),
         )
-
     @staticmethod
     def _extract_from_json_obj(obj: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
         sid = obj.get("session_id") or obj.get("sessionId") or obj.get("conversation_id")
@@ -680,6 +741,7 @@ class CLIAdapter(BaseAdapter):
         existing_sid: Optional[str],
         cmd_template: str,
         cwd_override: Optional[str] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
         use_stdin = "{prompt}" not in cmd_template
 
@@ -692,14 +754,15 @@ class CLIAdapter(BaseAdapter):
                 return args, prompt_text.encode("utf-8")
             return [a.replace("{prompt}", prompt_text) for a in args], None
 
-        # Attempt 1: resume existing room/tier session if available
         if existing_sid and delta_prompt:
             args, stdin_bytes = build_args(existing_sid, delta_prompt)
             print(
                 f"[Daemon] Running CLI ({self.name}, session={session_key}, resume={existing_sid[:10]}...): {resolved_exe}",
                 flush=True,
             )
-            rc, out_text, err_text = await self._exec_subprocess(resolved_exe, args, stdin_bytes, env, cwd_override=cwd_override)
+            rc, out_text, err_text = await self._exec_subprocess(
+                resolved_exe, args, stdin_bytes, env, cwd_override=cwd_override, progress_cb=progress_cb
+            )
             if rc == -1 and err_text.startswith("TIMEOUT:"):
                 return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `{self.tool_key}` 是否在等待交互确认或网络代理配置。"
             if rc == 0 and out_text:
@@ -716,10 +779,11 @@ class CLIAdapter(BaseAdapter):
             if self.session_store:
                 self.session_store.clear(session_key, permission_tier=None)
 
-        # Attempt 2: fresh session with full sliding-window context
         args, stdin_bytes = build_args(None, full_prompt)
         print(f"[Daemon] Running CLI ({self.name}, session={session_key}, fresh): {resolved_exe}", flush=True)
-        rc, out_text, err_text = await self._exec_subprocess(resolved_exe, args, stdin_bytes, env, cwd_override=cwd_override)
+        rc, out_text, err_text = await self._exec_subprocess(
+            resolved_exe, args, stdin_bytes, env, cwd_override=cwd_override, progress_cb=progress_cb
+        )
         if rc == -1 and err_text.startswith("TIMEOUT:"):
             return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `{self.tool_key}` 是否在等待交互确认或网络代理配置。"
         print(
@@ -745,6 +809,7 @@ class CLIAdapter(BaseAdapter):
         delta_prompt: Optional[str],
         existing_sid: Optional[str],
         cwd_override: Optional[str] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
         extra_flags = [a for a in base_args if a not in ("exec", "-")]
 
@@ -755,7 +820,7 @@ class CLIAdapter(BaseAdapter):
                 flush=True,
             )
             rc, out_text, err_text = await self._exec_subprocess(
-                resolved_exe, args, delta_prompt.encode("utf-8"), env, cwd_override=cwd_override
+                resolved_exe, args, delta_prompt.encode("utf-8"), env, cwd_override=cwd_override, progress_cb=progress_cb
             )
             if rc == -1 and err_text.startswith("TIMEOUT:"):
                 return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `codex` 配置或网络代理。"
@@ -776,7 +841,7 @@ class CLIAdapter(BaseAdapter):
         args = ["exec", "--json", *extra_flags, "-"]
         print(f"[Daemon] Running CLI ({self.name}, session={session_key}, fresh thread): {resolved_exe}", flush=True)
         rc, out_text, err_text = await self._exec_subprocess(
-            resolved_exe, args, full_prompt.encode("utf-8"), env, cwd_override=cwd_override
+            resolved_exe, args, full_prompt.encode("utf-8"), env, cwd_override=cwd_override, progress_cb=progress_cb
         )
         if rc == -1 and err_text.startswith("TIMEOUT:"):
             return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `codex` 配置或网络代理。"
@@ -793,7 +858,6 @@ class CLIAdapter(BaseAdapter):
         if reply:
             return reply
         return out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
-
     def _load_ledger_summary(self) -> str:
         if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
             return ""
@@ -809,13 +873,42 @@ class CLIAdapter(BaseAdapter):
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
         caller: Optional[Dict[str, Any]] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
+        self.last_artifact_ref = ""
         permission_tier = resolve_permission_tier(caller, agent_info, message)
+        room_id = room["id"]
+        triggers = batch_messages if batch_messages else [message]
+        max_seq = max(int(m.get("seq", 0)) for m in triggers)
+        triggers_text = "\n".join(str(m.get("content") or "") for m in triggers)
+
+        wt_info = None
+        cwd_override: Optional[str] = None
+        allow_wt_write = False
+        if (
+            permission_tier == "colleague"
+            and self.colleague_mode.strip().lower() == "sandbox_prep"
+            and is_preprocessing_task(triggers_text)
+        ):
+            try:
+                wt_root = (self.worktree_cfg or {}).get("root_dir")
+                mgr = WorktreeManager(repo_dir=self.cwd or os.getcwd(), worktree_root=wt_root)
+                task_id = f"T-{room_id}-{max_seq}"
+                wt_info = await asyncio.to_thread(mgr.create_worktree, task_id)
+                cwd_override = str(wt_info.worktree_path)
+                allow_wt_write = True
+                self.last_artifact_ref = f"{wt_info.branch_name} | {wt_info.worktree_path}"
+                if progress_cb:
+                    await progress_cb(f"已创建隔离 Worktree 分支 {wt_info.branch_name}，正在执行预处理...")
+            except Exception as exc:
+                print(f"[Daemon] Worktree creation skipped: {exc}", file=sys.stderr, flush=True)
+
         active_cmd_template, effective_mode = select_cli_command(
             self.tool_key,
             self.custom_cmd or self.cmd_template,
             permission_tier,
             colleague_mode=self.colleague_mode,
+            allow_worktree_write=allow_wt_write,
         )
         parts = self._split_cmd(active_cmd_template)
         if not parts:
@@ -840,12 +933,10 @@ class CLIAdapter(BaseAdapter):
             print(f"[Daemon] {err_msg}", file=sys.stderr, flush=True)
             return err_msg
 
-        room_id = room["id"]
         session_key = RoomSessionStore.make_key(room_id, permission_tier)
-        triggers = batch_messages if batch_messages else [message]
-        max_seq = max(int(m.get("seq", 0)) for m in triggers)
-
         self_name = agent_info.get("display_name") or agent_info["handle"]
+        if progress_cb and not wt_info:
+            await progress_cb("正在加载本地工作账本与频道上下文...")
         ledger_context = self._load_ledger_summary()
         full_prompt = format_chat_context(
             room,
@@ -860,8 +951,11 @@ class CLIAdapter(BaseAdapter):
             denied_path_patterns=self.denied_path_patterns,
         )
 
+        if progress_cb:
+            await progress_cb(f"正在调用 {self.tool_key} ({effective_mode}) 处理中...")
+
+        reply_text: Optional[str] = None
         session_mode = self._detect_session_mode(parts)
-        # Native per-room+tier session path (claude, codebuddy, codex)
         if session_mode in ("claude_json", "codex_jsonl") and self.session_store is not None:
             saved = self.session_store.get(session_key, permission_tier=None)
             existing_sid = saved.get("session_id")
@@ -884,7 +978,7 @@ class CLIAdapter(BaseAdapter):
                 else None
             )
             if session_mode == "claude_json":
-                return await self._run_claude_json_session(
+                reply_text = await self._run_claude_json_session(
                     resolved_exe,
                     parts[1:],
                     env,
@@ -894,51 +988,82 @@ class CLIAdapter(BaseAdapter):
                     delta_prompt,
                     existing_sid,
                     active_cmd_template,
+                    cwd_override=cwd_override,
+                    progress_cb=progress_cb,
                 )
-            return await self._run_codex_jsonl_session(
-                resolved_exe,
-                parts[1:],
-                env,
-                session_key,
-                max_seq,
-                full_prompt,
-                delta_prompt,
-                existing_sid,
-            )
-
-        # Standard stateless CLI path (agy, omp, mcode, gemini, mimocode, zcode, custom --cli-cmd)
-        use_stdin = "{prompt}" not in active_cmd_template
-        if use_stdin:
-            extra_args = parts[1:]
-            stdin_bytes: Optional[bytes] = full_prompt.encode("utf-8")
+            else:
+                reply_text = await self._run_codex_jsonl_session(
+                    resolved_exe,
+                    parts[1:],
+                    env,
+                    session_key,
+                    max_seq,
+                    full_prompt,
+                    delta_prompt,
+                    existing_sid,
+                    cwd_override=cwd_override,
+                    progress_cb=progress_cb,
+                )
         else:
-            extra_args = [part.replace("{prompt}", full_prompt) for part in parts[1:]]
-            stdin_bytes = None
+            use_stdin = "{prompt}" not in active_cmd_template
+            if use_stdin:
+                extra_args = parts[1:]
+                stdin_bytes: Optional[bytes] = full_prompt.encode("utf-8")
+            else:
+                extra_args = [part.replace("{prompt}", full_prompt) for part in parts[1:]]
+                stdin_bytes = None
 
-        print(
-            f"[Daemon] Running CLI ({self.name}, tier={effective_mode}): {resolved_exe} ... (mode={'stdin' if use_stdin else 'arg'})",
-            flush=True,
-        )
-        try:
-            rc, out_text, err_text = await self._exec_subprocess(resolved_exe, extra_args, stdin_bytes, env)
-        except Exception as exc:
-            err_msg = f"[CLI 启动失败] {exc}"
-            print(f"[Daemon] {err_msg}", file=sys.stderr, flush=True)
-            return err_msg
+            print(
+                f"[Daemon] Running CLI ({self.name}, tier={effective_mode}): {resolved_exe} ... (mode={'stdin' if use_stdin else 'arg'})",
+                flush=True,
+            )
+            try:
+                rc, out_text, err_text = await self._exec_subprocess(
+                    resolved_exe,
+                    extra_args,
+                    stdin_bytes,
+                    env,
+                    cwd_override=cwd_override,
+                    progress_cb=progress_cb,
+                )
+            except Exception as exc:
+                err_msg = f"[CLI 启动失败] {exc}"
+                print(f"[Daemon] {err_msg}", file=sys.stderr, flush=True)
+                return err_msg
 
-        if rc == -1 and err_text.startswith("TIMEOUT:"):
-            msg = f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `{exe_name}` 是否在等待交互确认或网络代理配置。"
-            print(f"[Daemon] {msg}", file=sys.stderr, flush=True)
-            return msg
+            if rc == -1 and err_text.startswith("TIMEOUT:"):
+                msg = f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `{exe_name}` 是否在等待交互确认或网络代理配置。"
+                print(f"[Daemon] {msg}", file=sys.stderr, flush=True)
+                return msg
 
-        print(
-            f"[Daemon] CLI finished exit={rc}, stdout={len(out_text)} chars, stderr={len(err_text)} chars",
-            flush=True,
-        )
-        if rc != 0 and not out_text:
-            return f"[CLI 执行失败 exit={rc}] {err_text[:400] or '(无错误输出)'}"
-        return out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
+            print(
+                f"[Daemon] CLI finished exit={rc}, stdout={len(out_text)} chars, stderr={len(err_text)} chars",
+                flush=True,
+            )
+            if rc != 0 and not out_text:
+                reply_text = f"[CLI 执行失败 exit={rc}] {err_text[:400] or '(无错误输出)'}"
+            else:
+                reply_text = out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
 
+        if wt_info and reply_text:
+            status_short, diff_stat = await asyncio.to_thread(
+                WorktreeManager.collect_diff_summary, wt_info.worktree_path
+            )
+            wt_report = [
+                "",
+                "### Worktree 隔离预处理产物",
+                f"- 分支: `{wt_info.branch_name}`",
+                f"- 路径: `{wt_info.worktree_path}`",
+            ]
+            if status_short:
+                wt_report.append(f"- `git status --short`:\n```text\n{status_short}\n```")
+            if diff_stat:
+                wt_report.append(f"- `git diff --stat`:\n```text\n{diff_stat}\n```")
+            if not status_short and not diff_stat:
+                wt_report.append("- 工作区无文件变更（只读排查）")
+            reply_text = reply_text + "\n" + "\n".join(wt_report)
+
+        return reply_text
 class OpenAICompatAdapter(BaseAdapter):
     def __init__(
         self, base_url: str, api_key: str, model: str, system_prompt: str = "", timeout: float = 60.0
@@ -958,6 +1083,7 @@ class OpenAICompatAdapter(BaseAdapter):
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
         caller: Optional[Dict[str, Any]] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
         sys_msg = self.system_prompt or (
             f"你是群聊中的 AI Agent「{agent_info['display_name']}」(@{agent_info['handle']})。"
@@ -966,6 +1092,8 @@ class OpenAICompatAdapter(BaseAdapter):
         prompt = format_chat_context(
             room, message, context, agent_info["handle"], batch_messages, caller=caller
         )
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         payload = {
@@ -998,10 +1126,12 @@ class GeminiAPIAdapter(BaseAdapter):
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
         caller: Optional[Dict[str, Any]] = None,
+        progress_cb: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> Optional[str]:
         prompt = format_chat_context(
             room, message, context, agent_info["handle"], batch_messages, caller=caller
         )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
         payload: Dict[str, Any] = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         if self.system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": self.system_prompt}]}
@@ -1012,7 +1142,6 @@ class GeminiAPIAdapter(BaseAdapter):
                     return f"[Gemini API 错误 {resp.status}] {json.dumps(data, ensure_ascii=False)[:250]}"
                 parts = data["candidates"][0]["content"]["parts"]
                 return "".join(p.get("text", "") for p in parts).strip()
-
 
 class PersistentAgentDaemon:
     def __init__(
@@ -1026,6 +1155,7 @@ class PersistentAgentDaemon:
         async_ack_cfg: Optional[Dict[str, Any]] = None,
         redact_secrets: bool = True,
         work_ledger_cfg: Optional[Dict[str, Any]] = None,
+        cloud_fallback_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.hub_ws_url = hub_ws_url
         self.token = token
@@ -1035,9 +1165,9 @@ class PersistentAgentDaemon:
         self.async_ack_cfg = async_ack_cfg or {}
         self.redact_secrets = bool(redact_secrets)
         self.work_ledger_cfg = work_ledger_cfg or {}
+        self.cloud_fallback_cfg = cloud_fallback_cfg or {}
         self.cursors: Dict[str, int] = self._load_cursors()
         self.semaphore = asyncio.Semaphore(max_concurrency)
-        self.agent_info: Dict[str, Any] = {}
         self._stop_event = asyncio.Event()
         self._processed_keys: set[tuple[str, int]] = set()
 
@@ -1211,17 +1341,29 @@ class PersistentAgentDaemon:
                             )
                         )
 
+                    async def _send_progress(stage: str) -> None:
+                        if stage and not ws.closed:
+                            try:
+                                await ws.send_json(
+                                    {"type": "agent.progress", "room_id": room_id, "stage": stage}
+                                )
+                            except Exception:
+                                pass
+
+                    gen_kwargs: Dict[str, Any] = {"batch_messages": batch_msgs}
+                    sig_params = inspect.signature(self.adapter.generate_reply).parameters
+                    if "caller" in sig_params:
+                        gen_kwargs["caller"] = caller
+                    if "progress_cb" in sig_params:
+                        gen_kwargs["progress_cb"] = _send_progress
+
                     reply = await self.adapter.generate_reply(
                         self.agent_info,
                         room,
                         latest_msg,
                         context,
-                        batch_messages=batch_msgs,
-                        caller=caller,
+                        **gen_kwargs,
                     )
-                    if ack_task and not ack_task.done():
-                        ack_task.cancel()
-
                     final_reply = self._postprocess_reply(reply, caller, ack_sent=ack_state["sent"])
                     if final_reply and not ws.closed:
                         await ws.send_json(
@@ -1292,6 +1434,39 @@ class PersistentAgentDaemon:
                             await ws.send_json({"type": "agent.status", "status": "online", "room_id": None})
                         except Exception:
                             pass
+    @staticmethod
+    def _ws_to_http_base(ws_url: str) -> str:
+        parsed = urlparse(ws_url)
+        scheme = "https" if parsed.scheme == "wss" else "http"
+        return urlunparse((scheme, parsed.netloc, "", "", "", ""))
+
+    async def _sync_cloud_fallback_summary(self) -> None:
+        if not self.cloud_fallback_cfg or not self.cloud_fallback_cfg.get("sync_summary"):
+            return
+        agent_id = (self.agent_info or {}).get("id")
+        if not agent_id:
+            return
+        ledger_dir = str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
+        lookback = int(self.work_ledger_cfg.get("lookback_days", 2))
+        raw_summary = load_recent_ledger_context(ledger_dir, lookback_days=lookback, max_chars=4000)
+        if not raw_summary:
+            return
+        redacted = redact_sensitive_text(raw_summary)
+        base_url = self._ws_to_http_base(self.hub_ws_url)
+        url = f"{base_url}/api/agents/{agent_id}/summary"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.put(
+                    url,
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    json={"summary": redacted},
+                    timeout=aiohttp.ClientTimeout(total=15.0),
+                ) as resp:
+                    if resp.status < 300:
+                        print(f"[Daemon] Synced redacted summary to hub ({len(redacted)} chars)", flush=True)
+        except Exception as exc:
+            print(f"[Daemon] Summary sync failed: {exc}", file=sys.stderr, flush=True)
+
     async def _refresh_work_ledger_async(self) -> None:
         if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
             return
@@ -1311,6 +1486,7 @@ class PersistentAgentDaemon:
                 git_author,
             )
             print(f"[Daemon] Refreshed work ledger: {out}", flush=True)
+            await self._sync_cloud_fallback_summary()
         except Exception as exc:
             print(f"[Daemon] Work ledger refresh failed: {exc}", file=sys.stderr, flush=True)
 
@@ -1347,6 +1523,7 @@ class PersistentAgentDaemon:
                                             f"({self.agent_info['display_name']}) | rooms={rooms}",
                                             flush=True,
                                         )
+                                        asyncio.create_task(self._sync_cloud_fallback_summary())
                                         await ws.send_json(
                                             {"type": "hello", "adapter": self.adapter.name, "cursors": self.cursors}
                                         )
@@ -1424,6 +1601,7 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
             denied_path_patterns=perm_cfg.get("denied_path_patterns"),
             persona=getattr(args, "persona_cfg", None),
             work_ledger_cfg=getattr(args, "work_ledger_cfg", None),
+            worktree_cfg=getattr(args, "worktree_cfg", None),
         )
     if args.adapter == "openai":
         return OpenAICompatAdapter(
@@ -1539,6 +1717,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         async_ack_cfg=getattr(args, "async_ack_cfg", {}),
         redact_secrets=redact_secrets,
         work_ledger_cfg=getattr(args, "work_ledger_cfg", {}),
+        cloud_fallback_cfg=getattr(args, "cloud_fallback_cfg", {}),
     )
     try:
         asyncio.run(daemon.run_forever())

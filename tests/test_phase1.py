@@ -213,3 +213,63 @@ def test_smart_ack_timing_branch_and_postprocess() -> None:
         assert "@我 (群主)" in sent_msgs_slow[1]["content"]
 
     asyncio.run(run())
+
+
+def test_cli_adapter_colleague_vs_owner_runtime(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify colleague vs owner tier switches CLI command & session key and logs clearly at runtime."""
+    recorded_calls: List[Dict[str, Any]] = []
+    store = RoomSessionStore(str(tmp_path / "cli_sessions.json"))
+    adapter = CLIAdapter(
+        cmd_template="claude -p --dangerously-skip-permissions",
+        tool_label="claude",
+        session_store=store,
+        colleague_mode="readonly",
+    )
+
+    monkeypatch.setattr("shutil.which", lambda exe, path=None: f"/usr/bin/{exe}")
+
+    async def fake_exec(
+        resolved_exe: str,
+        extra_args: List[str],
+        stdin_bytes: Optional[bytes],
+        env: Dict[str, str],
+        cwd_override: Optional[str] = None,
+        progress_cb: Any = None,
+    ) -> tuple[int, str, str]:
+        recorded_calls.append(
+            {
+                "exe": resolved_exe,
+                "args": extra_args,
+                "prompt": stdin_bytes.decode("utf-8") if stdin_bytes else "",
+            }
+        )
+        sid = "sid-colleague" if any("--allowedTools" in a for a in extra_args) else "sid-owner"
+        return 0, json.dumps({"session_id": sid, "result": f"ok:{sid}"}), ""
+
+    monkeypatch.setattr(adapter, "_exec_subprocess", fake_exec)
+
+    async def run() -> None:
+        room = {"id": "general", "name": "综合协作群"}
+        agent_info = {"id": "ag1", "handle": "myclaude", "display_name": "我的Claude", "owner_id": "user-owner", "owner_name": "我 (群主)"}
+
+        col_msg = {"id": 10, "seq": 10, "sender_id": "user-alice", "sender_name": "Alice", "sender_handle": "alice", "content": "昨天做了什么"}
+        col_caller = {"sender_id": "user-alice", "sender_name": "Alice", "is_owner": False, "owner_id": "user-owner", "owner_name": "我 (群主)"}
+        res_col = await adapter.generate_reply(agent_info, room, col_msg, [col_msg], caller=col_caller)
+        assert res_col == "ok:sid-colleague"
+
+        own_msg = {"id": 11, "seq": 11, "sender_id": "user-owner", "sender_name": "我 (群主)", "sender_handle": "me", "content": "帮我改下代码"}
+        own_caller = {"sender_id": "user-owner", "sender_name": "我 (群主)", "is_owner": True, "owner_id": "user-owner", "owner_name": "我 (群主)"}
+        res_own = await adapter.generate_reply(agent_info, room, own_msg, [own_msg], caller=own_caller)
+        assert res_own == "ok:sid-owner"
+
+    asyncio.run(run())
+
+    captured = capsys.readouterr().out
+    assert "tier=colleague (mode=colleague:readonly)" in captured
+    assert "tier=owner (mode=owner)" in captured
+    assert "--allowedTools" in recorded_calls[0]["args"]
+    assert "--dangerously-skip-permissions" in recorded_calls[1]["args"]
+    assert "严格只读边界模式" in recorded_calls[0]["prompt"]
+    assert "owner 全权限模式" in recorded_calls[1]["prompt"]
+    assert store.get("general", permission_tier="colleague")["session_id"] == "sid-colleague"
+    assert store.get("general", permission_tier="owner")["session_id"] == "sid-owner"

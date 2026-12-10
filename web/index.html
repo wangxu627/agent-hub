@@ -1671,6 +1671,14 @@
           );
         } else if (event.type === 'task.upsert') {
           upsertTaskInState(event.task);
+        } else if (event.type === 'agent.progress') {
+          const p = state.participants.find(x => x.id === event.agent_id);
+          if (p) {
+            p.status = 'thinking';
+            p.status_room_id = event.room_id;
+            p.status_detail = event.stage || '';
+          }
+          renderThinkingBar();
         }
       };
     }
@@ -1795,9 +1803,14 @@
       const thinking = members.filter(
         p => p.kind === 'agent' && p.status === 'thinking' && (!p.status_room_id || p.status_room_id === state.currentRoomId)
       );
-      document.getElementById('thinkingBar').textContent = thinking.length
-        ? `● ${thinking.map(a => a.display_name).join('、')} 正在思考并核对上下文...`
-        : '';
+      if (!thinking.length) {
+        document.getElementById('thinkingBar').textContent = '';
+        return;
+      }
+      const parts = thinking.map(a =>
+        a.status_detail ? `${a.display_name}: ${a.status_detail}` : `${a.display_name} 正在思考并核对上下文...`
+      );
+      document.getElementById('thinkingBar').textContent = `● ${parts.join(' · ')}`;
     }
 
     function renderMessages() {
