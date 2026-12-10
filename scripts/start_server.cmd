@@ -12,27 +12,22 @@ if "%AGENTHUB_HOST%"=="" set "AGENTHUB_HOST=0.0.0.0"
 if "%AGENTHUB_PORT%"=="" set "AGENTHUB_PORT=8765"
 
 set "PY_EXE="
-if exist ".venv\Scripts\python.exe" (
-    set "PY_EXE=.venv\Scripts\python.exe"
-)
+if exist ".venv\Scripts\python.exe" set "PY_EXE=.venv\Scripts\python.exe"
+if not "%PY_EXE%"=="" goto :check_deps
 
-if "%PY_EXE%"=="" (
-    where uv >nul 2>&1
-    if %ERRORLEVEL%==0 (
-        uv run python scripts\_win_runner.py
-        set "EXIT_CODE=%ERRORLEVEL%"
-        popd >nul
-        endlocal & exit /b %EXIT_CODE%
-    )
-)
+where uv >nul 2>&1
+if errorlevel 1 goto :find_python
+uv run python scripts\_win_runner.py
+set "EXIT_CODE=%ERRORLEVEL%"
+popd >nul
+endlocal & exit /b %EXIT_CODE%
 
-if "%PY_EXE%"=="" (
-    for %%P in (python py python3) do (
-        if "%PY_EXE%"=="" (
-            where %%P >nul 2>&1
-            if not errorlevel 1 (
-                for /f "usebackq delims=" %%I in (`call %%P -c "import sys; print(sys.executable)" 2^>nul`) do set "PY_EXE=%%I"
-            )
+:find_python
+for %%P in (python py python3) do (
+    if "%PY_EXE%"=="" (
+        where %%P >nul 2>&1
+        if not errorlevel 1 (
+            for /f "usebackq delims=" %%I in (`call %%P -c "import sys; print(sys.executable)" 2^>nul`) do set "PY_EXE=%%I"
         )
     )
 )
@@ -43,9 +38,10 @@ if "%PY_EXE%"=="" (
     exit /b 1
 )
 
+:check_deps
 "%PY_EXE%" -c "import aiohttp, yaml" >nul 2>&1
-if not %ERRORLEVEL%==0 (
-    echo [AgentHub] Error: Required packages (aiohttp, pyyaml) are not installed in %PY_EXE%.
+if errorlevel 1 (
+    echo [AgentHub] Error: Required packages aiohttp and pyyaml are not installed in "%PY_EXE%".
     echo Run: uv sync
     popd >nul
     exit /b 1
