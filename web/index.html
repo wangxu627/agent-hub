@@ -454,6 +454,61 @@
     }
     .tool-tab.active { background: var(--black); color: #fff; border-color: var(--black); }
     .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 15px; }
+
+    /* Right Inspector Tabs & Review Cards */
+    .inspector-tabs {
+      display: flex; gap: 6px; padding: 10px 14px 8px;
+      border-bottom: 1px solid var(--border); background: rgba(255, 255, 255, 0.72);
+    }
+    .inspector-tab {
+      flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 10px; border-radius: 12px; font-size: 12.5px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-soft);
+      color: var(--muted); cursor: pointer; transition: all 0.14s;
+    }
+    .inspector-tab:hover { color: var(--text); border-color: var(--border-strong); }
+    .inspector-tab.active { background: var(--black); color: #fff; border-color: var(--black); }
+    .tab-badge {
+      background: #ef4444; color: #fff; font-size: 10.5px; font-weight: 700;
+      padding: 1px 6px; border-radius: 999px; line-height: 1.3;
+    }
+    .task-card {
+      background: #fff; border: 1px solid var(--border); border-radius: 14px;
+      padding: 12px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 7px;
+    }
+    .task-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .task-title { font-size: 13px; font-weight: 700; line-height: 1.4; }
+    .task-status {
+      font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+      background: #fef3c7; color: #b45309;
+    }
+    .task-status.accepted { background: #dcfce7; color: #15803d; }
+    .task-status.rejected { background: #fee2e2; color: #b91c1c; }
+    .task-summary {
+      font-size: 12px; color: var(--text); line-height: 1.5;
+      background: var(--surface-soft); border-radius: 10px; padding: 8px 10px;
+      white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow-y: auto;
+    }
+    .task-artifact {
+      font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace;
+      background: #f8fafc; border: 1px dashed var(--border-strong); border-radius: 8px; padding: 5px 8px;
+      word-break: break-all;
+    }
+    .task-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 2px; }
+    .btn-accept {
+      background: #16a34a; color: #fff; border: none; border-radius: 999px;
+      padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .btn-accept:hover { background: #15803d; }
+    .btn-reject {
+      background: #fff; color: #dc2626; border: 1px solid #fecaca; border-radius: 999px;
+      padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .btn-reject:hover { background: #fef2f2; }
+    .auth-error {
+      font-size: 12px; color: var(--red); background: #fef2f2; border: 1px solid #fecaca;
+      border-radius: 10px; padding: 7px 10px; margin-bottom: 10px; display: none;
+    }
   </style>
 </head>
 <body>
@@ -481,9 +536,11 @@
     <div class="sender-switcher">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <span style="color:var(--muted);font-weight:600;">当前登录身份</span>
-        <button class="pill-btn" onclick="addHumanPrompt()">+ 新用户</button>
+        <button id="addHumanBtn" class="pill-btn" onclick="addHumanPrompt()">+ 新用户</button>
+        <button id="logoutBtn" class="pill-btn" style="display:none;" onclick="logoutUser()">退出登录</button>
       </div>
       <select id="senderSelect"></select>
+      <div id="authedUserBox" style="display:none;margin-top:6px;padding:7px 10px;background:#fff;border:1px solid var(--border-strong);border-radius:10px;font-size:12.5px;font-weight:600;"></div>
     </div>
   </aside>
 
@@ -517,10 +574,17 @@
   <!-- Right Inspector -->
   <aside class="panel">
     <div class="brand">
-      <h1 style="font-size:15px;">本群成员 &amp; 长连接</h1>
+      <h1 style="font-size:15px;">协作面板</h1>
       <span class="conn-pill">零轮询</span>
     </div>
-    <div class="inspector-body">
+    <div class="inspector-tabs">
+      <button id="tabMembersBtn" class="inspector-tab active" onclick="switchInspectorTab('members')">成员与 Bots</button>
+      <button id="tabReviewBtn" class="inspector-tab" onclick="switchInspectorTab('review')">
+        <span>待我审阅</span>
+        <span id="reviewBadge" class="tab-badge" style="display:none;">0</span>
+      </button>
+    </div>
+    <div id="membersPane" class="inspector-body">
       <div class="card">
         <div class="card-head">
           <h3>本群人类成员</h3>
@@ -555,8 +619,25 @@
         </div>
       </div>
     </div>
-  </aside>
 
+    <div id="reviewPane" class="inspector-body" style="display:none;">
+      <div class="card">
+        <div class="card-head">
+          <h3>待我审阅的预处理任务</h3>
+          <button class="pill-btn" onclick="loadTasks()">刷新</button>
+        </div>
+        <div class="meta-small" style="margin-bottom:8px;">同事派单由数字替身预处理完成后汇总至此，待你一键拍板。</div>
+        <div id="reviewTasksList" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>近期替身审计记录</h3>
+          <button class="pill-btn" onclick="loadAuditLogs()">查看</button>
+        </div>
+        <div id="auditLogsList" class="meta-small">点击「查看」加载最近交互记录。</div>
+      </div>
+    </div>
+  </aside>
   <!-- Register My Agent Bot Modal -->
   <div id="agentModal" class="modal-backdrop">
     <div class="modal">
@@ -681,12 +762,45 @@
     </div>
   </div>
 
+  <!-- Password Auth Modal -->
+  <div id="authModal" class="modal-backdrop" style="z-index:90;">
+    <div class="modal" style="width:420px;">
+      <h3 id="authModalTitle">登录 AgentHub 团队空间</h3>
+      <div class="tool-tabs">
+        <button id="authTabLogin" type="button" class="tool-tab active" onclick="setAuthModeTab('login')">登录</button>
+        <button id="authTabRegister" type="button" class="tool-tab" onclick="setAuthModeTab('register')">注册新账号</button>
+      </div>
+      <div id="authErrorBox" class="auth-error"></div>
+      <div class="field">
+        <label>账号 Handle（英文/数字，例如 alice）</label>
+        <input id="authHandle" placeholder="alice" />
+      </div>
+      <div id="authDisplayNameWrap" class="field" style="display:none;">
+        <label>显示名称（群聊中展示）</label>
+        <input id="authDisplayName" placeholder="Alice" />
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input id="authPassword" type="password" placeholder="至少 4 位密码" onkeydown="if(event.key==='Enter')submitAuthForm()" />
+      </div>
+      <div class="modal-actions">
+        <button id="authSubmitBtn" type="button" class="btn-black" style="width:100%;" onclick="submitAuthForm()">登录进入</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let state = {
       rooms: [],
       participants: [],
       currentRoomId: 'general',
       currentSenderId: localStorage.getItem('agenthub_user_id') || 'user-owner',
+      authMode: 'dev',
+      currentUser: null,
+      authFormMode: 'login',
+      inspectorTab: 'members',
+      tasks: [],
+      auditLogs: [],
       messagesByRoom: {},
       unreadMentions: {},
       ws: null,
@@ -696,7 +810,6 @@
       selectedToolKey: 'claude',
       selectedAvatar: 'robot-blue',
     };
-
     function getCurrentRoom() {
       return state.rooms.find(r => r.id === state.currentRoomId);
     }
@@ -1255,6 +1368,228 @@
 
     // ---------- Bootstrap & WebSocket ----------
 
+    async function loadTasks() {
+      const ownerId = state.currentSenderId;
+      if (!ownerId) return;
+      try {
+        const res = await fetch(`/api/tasks?owner_id=${encodeURIComponent(ownerId)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        state.tasks = data.tasks || [];
+        renderReviewPane();
+      } catch (_) {}
+    }
+
+    async function loadAuditLogs() {
+      const ownerId = state.currentSenderId;
+      if (!ownerId) return;
+      try {
+        const res = await fetch(`/api/audit-logs?owner_id=${encodeURIComponent(ownerId)}&limit=20`);
+        if (!res.ok) return;
+        const data = await res.json();
+        state.auditLogs = data.audit_logs || [];
+        renderAuditLogs();
+      } catch (_) {}
+    }
+
+    function renderAuditLogs() {
+      const box = document.getElementById('auditLogsList');
+      if (!box) return;
+      if (!state.auditLogs.length) {
+        box.innerHTML = '<div class="meta-small">暂无替身交互记录。</div>';
+        return;
+      }
+      box.innerHTML = state.auditLogs.slice(0, 10).map(l => `
+        <div style="padding:6px 0;border-top:1px solid var(--border);">
+          <div><strong>${escapeHtml(l.caller_name || l.caller_id)}</strong> → ${escapeHtml(l.agent_name || l.agent_id)} <span class="owner-tag">${escapeHtml(l.permission_tier)}</span></div>
+          <div class="meta-small">${escapeHtml((l.prompt_preview || '').slice(0, 80))} (${l.duration_ms || 0}ms)</div>
+        </div>
+      `).join('');
+    }
+
+    function switchInspectorTab(tab) {
+      state.inspectorTab = tab;
+      document.getElementById('tabMembersBtn').classList.toggle('active', tab === 'members');
+      document.getElementById('tabReviewBtn').classList.toggle('active', tab === 'review');
+      document.getElementById('membersPane').style.display = tab === 'members' ? 'flex' : 'none';
+      document.getElementById('reviewPane').style.display = tab === 'review' ? 'flex' : 'none';
+      if (tab === 'review') {
+        loadTasks();
+      }
+    }
+
+    function renderReviewPane() {
+      const myTasks = (state.tasks || []).filter(t => t.owner_id === state.currentSenderId);
+      const waiting = myTasks.filter(t => t.status === 'waiting_owner');
+      const badge = document.getElementById('reviewBadge');
+      if (badge) {
+        badge.textContent = String(waiting.length);
+        badge.style.display = waiting.length > 0 ? 'inline-block' : 'none';
+      }
+      const listEl = document.getElementById('reviewTasksList');
+      if (!listEl) return;
+      if (!myTasks.length) {
+        listEl.innerHTML = '<div class="meta-small">暂无待审阅或已处理的任务单。</div>';
+        return;
+      }
+      const statusLabel = {
+        queued: '排队中',
+        pre_processing: '预处理中',
+        waiting_owner: '待我审阅',
+        accepted: '已采纳',
+        rejected: '已驳回',
+      };
+      listEl.innerHTML = myTasks.map(t => `
+        <div class="task-card">
+          <div class="task-card-head">
+            <div class="task-title">${escapeHtml(t.title)}</div>
+            <span class="task-status ${escapeHtml(t.status)}">${statusLabel[t.status] || escapeHtml(t.status)}</span>
+          </div>
+          <div class="meta-small">发起人: <strong>${escapeHtml(t.requester_name || t.requester_id || '同事')}</strong> · 替身: ${escapeHtml(t.assignee_name || t.assignee_agent_id || '-')}</div>
+          ${t.summary ? `<div class="task-summary">${escapeHtml(t.summary)}</div>` : ''}
+          ${t.artifact_ref ? `<div class="task-artifact">产物: ${escapeHtml(t.artifact_ref)}</div>` : ''}
+          ${t.status === 'waiting_owner' ? `
+            <div class="task-actions">
+              <button type="button" class="btn-reject" onclick="decideTask('${escapeHtml(t.id)}', 'rejected')">驳回</button>
+              <button type="button" class="btn-accept" onclick="decideTask('${escapeHtml(t.id)}', 'accepted')">采纳</button>
+            </div>
+          ` : ''}
+        </div>
+      `).join('');
+    }
+
+    async function decideTask(taskId, status) {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast('操作失败', err.error || `HTTP ${res.status}`, null);
+        return;
+      }
+      const data = await res.json();
+      upsertTaskInState(data.task);
+      showToast(status === 'accepted' ? '已采纳任务结果' : '已驳回任务结果', data.task.title, data.task.room_id);
+    }
+
+    async function createTaskFromMessage(msgId) {
+      const msgs = state.messagesByRoom[state.currentRoomId] || [];
+      const m = msgs.find(x => x.id === msgId);
+      if (!m) return;
+      const title = (m.content || '').trim().slice(0, 60) || '消息转待审任务';
+      const res = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room_id: state.currentRoomId,
+          source_message_id: m.id,
+          title,
+          requester_id: m.sender_id,
+          assignee_agent_id: m.sender_kind === 'agent' ? m.sender_id : '',
+          owner_id: state.currentSenderId,
+          status: 'waiting_owner',
+          summary: m.content,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        upsertTaskInState(data.task);
+        switchInspectorTab('review');
+      }
+    }
+
+    function upsertTaskInState(task) {
+      if (!task) return;
+      const idx = state.tasks.findIndex(t => t.id === task.id);
+      if (idx >= 0) {
+        state.tasks[idx] = task;
+      } else {
+        state.tasks.unshift(task);
+      }
+      renderReviewPane();
+    }
+
+    function setAuthModeTab(mode) {
+      state.authFormMode = mode;
+      document.getElementById('authTabLogin').classList.toggle('active', mode === 'login');
+      document.getElementById('authTabRegister').classList.toggle('active', mode === 'register');
+      document.getElementById('authDisplayNameWrap').style.display = mode === 'register' ? 'block' : 'none';
+      document.getElementById('authSubmitBtn').textContent = mode === 'register' ? '注册并登录' : '登录进入';
+      document.getElementById('authErrorBox').style.display = 'none';
+    }
+
+    async function submitAuthForm() {
+      const handle = document.getElementById('authHandle').value.trim();
+      const display_name = document.getElementById('authDisplayName').value.trim() || handle;
+      const password = document.getElementById('authPassword').value;
+      const errBox = document.getElementById('authErrorBox');
+      errBox.style.display = 'none';
+      if (!handle || !password) {
+        errBox.textContent = '请填写账号与密码';
+        errBox.style.display = 'block';
+        return;
+      }
+      const endpoint = state.authFormMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+      const body = state.authFormMode === 'register' ? { handle, display_name, password } : { handle, password };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errBox.textContent = data.error || '认证失败';
+        errBox.style.display = 'block';
+        return;
+      }
+      state.currentUser = data.user;
+      state.currentSenderId = data.user.id;
+      document.getElementById('authModal').classList.remove('open');
+      document.getElementById('authPassword').value = '';
+      await bootstrap();
+    }
+
+    async function logoutUser() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      state.currentUser = null;
+      if (state.ws) {
+        try { state.ws.close(); } catch (_) {}
+        state.ws = null;
+      }
+      document.getElementById('authModal').classList.add('open');
+    }
+
+    function syncAuthUI() {
+      const sel = document.getElementById('senderSelect');
+      const addBtn = document.getElementById('addHumanBtn');
+      const logoutBtn = document.getElementById('logoutBtn');
+      const authedBox = document.getElementById('authedUserBox');
+      const authModal = document.getElementById('authModal');
+
+      if (state.authMode === 'password') {
+        sel.style.display = 'none';
+        addBtn.style.display = 'none';
+        if (state.currentUser) {
+          logoutBtn.style.display = 'inline-block';
+          authedBox.style.display = 'block';
+          authedBox.textContent = `${state.currentUser.display_name} (@${state.currentUser.handle})`;
+          authModal.classList.remove('open');
+        } else {
+          logoutBtn.style.display = 'none';
+          authedBox.style.display = 'none';
+          authModal.classList.add('open');
+        }
+      } else {
+        sel.style.display = 'block';
+        addBtn.style.display = 'inline-block';
+        logoutBtn.style.display = 'none';
+        authedBox.style.display = 'none';
+        authModal.classList.remove('open');
+      }
+    }
+
     async function bootstrap() {
       updateNotifyBtn();
       try {
@@ -1262,22 +1597,39 @@
         const data = await res.json();
         state.rooms = data.rooms;
         state.participants = data.participants;
-        if (!state.participants.find(p => p.id === state.currentSenderId)) {
-          const firstHuman = state.participants.find(p => p.kind === 'human');
-          if (firstHuman) state.currentSenderId = firstHuman.id;
+        state.authMode = data.auth_mode || 'dev';
+        state.currentUser = data.current_user || null;
+
+        if (state.authMode === 'password') {
+          syncAuthUI();
+          if (!state.currentUser) {
+            renderAll();
+            return;
+          }
+          state.currentSenderId = state.currentUser.id;
+        } else {
+          syncAuthUI();
+          if (!state.participants.find(p => p.id === state.currentSenderId)) {
+            const firstHuman = state.participants.find(p => p.kind === 'human');
+            if (firstHuman) state.currentSenderId = firstHuman.id;
+          }
         }
+
         if (state.rooms.length && !state.rooms.find(r => r.id === state.currentRoomId)) {
           state.currentRoomId = state.rooms[0].id;
         }
         renderAll();
-        await loadRoomMessages(state.currentRoomId);
-        connectWS();
+        await Promise.all([loadRoomMessages(state.currentRoomId), loadTasks()]);
+        if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
+          connectWS();
+        }
       } catch (err) {
         showToast('无法连接服务端', '请确认 AgentHub Server 已启动并通过 http://127.0.0.1:8765 访问', null);
       }
     }
 
     function connectWS() {
+      if (state.authMode === 'password' && !state.currentUser) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${location.host}/ws/user`);
       state.ws = ws;
@@ -1290,7 +1642,9 @@
         const el = document.getElementById('wsState');
         el.textContent = '重连中';
         el.classList.add('offline');
-        setTimeout(connectWS, 2000);
+        if (state.authMode !== 'password' || state.currentUser) {
+          setTimeout(connectWS, 2000);
+        }
       };
       ws.onmessage = (ev) => {
         const event = JSON.parse(ev.data);
@@ -1309,6 +1663,14 @@
           }
           notifyIfMentioned(event);
           if (msg.room_id === state.currentRoomId) renderMessages();
+        } else if (event.type === 'agent.offline_queued') {
+          showToast(
+            '对方电脑当前离线',
+            `「${event.agent_name || 'Bot'}」当前离线，消息已排队，上线后自动处理`,
+            event.room_id || null
+          );
+        } else if (event.type === 'task.upsert') {
+          upsertTaskInState(event.task);
         }
       };
     }
@@ -1332,9 +1694,9 @@
       renderRoomHeader();
       renderSidebar();
       renderInspector();
+      renderReviewPane();
       renderThinkingBar();
     }
-
     function renderRoomHeader() {
       const room = getCurrentRoom();
       if (!room) return;
@@ -1376,6 +1738,7 @@
         state.currentSenderId = sel.value;
         localStorage.setItem('agenthub_user_id', sel.value);
         renderMessages();
+        loadTasks();
       };
     }
 
@@ -1461,6 +1824,7 @@
                 <strong>${escapeHtml(m.sender_name)}</strong>
                 <span class="tag ${m.sender_kind}">${m.sender_kind === 'agent' ? 'Agent' : '用户'}</span>
                 ${m.agent_hop > 0 ? `<span class="tag hop">接力 #${m.agent_hop}</span>` : ''}
+                <button type="button" class="pill-btn" style="padding:1px 7px;font-size:10px;margin-left:4px;" onclick="createTaskFromMessage(${m.id})">转待审任务</button>
                 <span class="handle" style="margin-left:auto;">${fmtTime(m.created_at)}</span>
               </div>
               <div class="msg-text">${formatContent(m.content)}</div>

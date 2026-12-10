@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import secrets
 import sqlite3
@@ -9,6 +11,21 @@ import time
 from typing import Any, Dict, List, Optional
 
 
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), 120_000).hex()
+    return f"pbkdf2_sha256${salt}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    parts = stored_hash.split("$", 2)
+    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+        return False
+    _, salt, expected_hex = parts
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), 120_000).hex()
+    return hmac.compare_digest(digest, expected_hex)
 class Database:
     """Thread-safe SQLite wrapper with WAL mode, room memberships, and per-room monotonic sequences."""
 
@@ -85,6 +102,47 @@ class Database:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (agent_id, room_id)
             );
+
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                session_token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES participants(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                source_message_id INTEGER,
+                title TEXT NOT NULL,
+                requester_id TEXT NOT NULL,
+                assignee_agent_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued', 'pre_processing', 'waiting_owner', 'accepted', 'rejected')),
+                summary TEXT DEFAULT '',
+                artifact_ref TEXT DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks(owner_id, status);
+
+            CREATE TABLE IF NOT EXISTS agent_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                room_id TEXT NOT NULL,
+                caller_id TEXT NOT NULL,
+                permission_tier TEXT NOT NULL,
+                prompt_preview TEXT DEFAULT '',
+                reply_preview TEXT DEFAULT '',
+                duration_ms INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'ok',
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_agent_created ON agent_audit_logs(agent_id, created_at DESC);
             """
         )
         room_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(rooms)").fetchall()}
@@ -95,8 +153,9 @@ class Database:
             self.conn.execute("ALTER TABLE participants ADD COLUMN owner_id TEXT DEFAULT ''")
         if "avatar" not in part_cols:
             self.conn.execute("ALTER TABLE participants ADD COLUMN avatar TEXT DEFAULT ''")
+        if "password_hash" not in part_cols:
+            self.conn.execute("ALTER TABLE participants ADD COLUMN password_hash TEXT DEFAULT ''")
         self.conn.commit()
-
     def _seed_defaults(self) -> None:
         now = time.time()
         cur = self.conn.execute("SELECT COUNT(*) FROM rooms")
@@ -517,3 +576,316 @@ class Database:
         d = dict(row)
         d["mentions"] = [m for m in d["mentions"].split(",") if m] if d.get("mentions") else []
         return d
+
+    # ---------- Auth & Sessions ----------
+
+    def register_human(
+        self,
+        handle: str,
+        display_name: str,
+        password: str,
+        avatar_color: str = "#06b6d4",
+        room_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        clean_handle = "".join(c for c in handle.lower().strip() if c.isalnum() or c in ("-", "_"))
+        if not clean_handle:
+            raise ValueError("Invalid handle")
+        if not password or len(password) < 4:
+            raise ValueError("密码长度至少为 4 位")
+        existing = self.get_participant_by_handle(clean_handle)
+        if existing:
+            raise ValueError(f"账号 @{clean_handle} 已存在")
+        clean_name = (display_name or clean_handle).strip()
+        uid = f"user-{clean_handle}-{secrets.token_hex(3)}"
+        now = time.time()
+        pw_hash = hash_password(password)
+        self.conn.execute(
+            """INSERT INTO participants
+               (id, handle, display_name, kind, avatar_color, owner_id, owner_name, role_desc, token, trigger_mode, password_hash, created_at)
+               VALUES (?, ?, ?, 'human', ?, ?, ?, '团队成员', NULL, 'mention', ?, ?)""",
+            (uid, clean_handle, clean_name, avatar_color, uid, clean_name, pw_hash, now),
+        )
+        target_rooms = room_ids if room_ids is not None else [r["id"] for r in self.list_rooms()]
+        for rid in target_rooms:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO room_members (room_id, participant_id, joined_at) VALUES (?, ?, ?)",
+                (rid, uid, now),
+            )
+        self.conn.commit()
+        return self.get_participant_by_id(uid)  # type: ignore[return-value]
+
+    def authenticate_human(self, handle: str, password: str) -> Optional[Dict[str, Any]]:
+        user = self.get_participant_by_handle(handle.strip())
+        if not user or user["kind"] != "human":
+            return None
+        if not verify_password(password, user.get("password_hash") or ""):
+            return None
+        return user
+
+    def set_human_password(self, user_id: str, password: str) -> bool:
+        pw_hash = hash_password(password)
+        cur = self.conn.execute(
+            "UPDATE participants SET password_hash = ? WHERE id = ? AND kind = 'human'",
+            (pw_hash, user_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def create_user_session(self, user_id: str, ttl_seconds: int = 7 * 86400) -> Dict[str, Any]:
+        now = time.time()
+        token = f"sess_{secrets.token_urlsafe(32)}"
+        expires_at = now + ttl_seconds
+        self.conn.execute(
+            "INSERT INTO user_sessions (session_token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (token, user_id, now, expires_at),
+        )
+        self.conn.commit()
+        return {"session_token": token, "user_id": user_id, "created_at": now, "expires_at": expires_at}
+
+    def get_user_session(self, session_token: str) -> Optional[Dict[str, Any]]:
+        if not session_token:
+            return None
+        row = self.conn.execute(
+            """
+            SELECT s.session_token, s.expires_at, p.*
+            FROM user_sessions s
+            INNER JOIN participants p ON p.id = s.user_id
+            WHERE s.session_token = ?
+            """,
+            (session_token,),
+        ).fetchone()
+        if not row:
+            return None
+        if float(row["expires_at"]) <= time.time():
+            self.delete_user_session(session_token)
+            return None
+        d = dict(row)
+        d.pop("session_token", None)
+        d.pop("expires_at", None)
+        return d
+
+    def delete_user_session(self, session_token: str) -> None:
+        if not session_token:
+            return
+        self.conn.execute("DELETE FROM user_sessions WHERE session_token = ?", (session_token,))
+        self.conn.commit()
+
+    # ---------- Lightweight Tasks ----------
+
+    def create_task(
+        self,
+        room_id: str,
+        title: str,
+        requester_id: str,
+        assignee_agent_id: str,
+        owner_id: str,
+        status: str = "waiting_owner",
+        summary: str = "",
+        artifact_ref: str = "",
+        source_message_id: Optional[int] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        tid = (task_id or "").strip() or f"T-{secrets.token_hex(4).upper()}"
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT INTO tasks
+            (id, room_id, source_message_id, title, requester_id, assignee_agent_id, owner_id, status, summary, artifact_ref, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tid,
+                room_id,
+                source_message_id,
+                title.strip() or "未命名任务",
+                requester_id,
+                assignee_agent_id,
+                owner_id,
+                status,
+                summary,
+                artifact_ref,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return self.get_task(tid)  # type: ignore[return-value]
+
+    def upsert_task(
+        self,
+        task_id: str,
+        room_id: str,
+        title: str,
+        requester_id: str,
+        assignee_agent_id: str,
+        owner_id: str,
+        status: str = "waiting_owner",
+        summary: str = "",
+        artifact_ref: str = "",
+        source_message_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        tid = task_id.strip() or f"T-{secrets.token_hex(4).upper()}"
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT INTO tasks
+            (id, room_id, source_message_id, title, requester_id, assignee_agent_id, owner_id, status, summary, artifact_ref, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                status = excluded.status,
+                summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE tasks.summary END,
+                artifact_ref = CASE WHEN excluded.artifact_ref != '' THEN excluded.artifact_ref ELSE tasks.artifact_ref END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                tid,
+                room_id,
+                source_message_id,
+                title.strip() or "未命名任务",
+                requester_id,
+                assignee_agent_id,
+                owner_id,
+                status,
+                summary,
+                artifact_ref,
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return self.get_task(tid)  # type: ignore[return-value]
+
+    def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute(
+            """
+            SELECT t.*,
+                   req.display_name AS requester_name,
+                   ag.display_name AS assignee_name
+            FROM tasks t
+            LEFT JOIN participants req ON req.id = t.requester_id
+            LEFT JOIN participants ag ON ag.id = t.assignee_agent_id
+            WHERE t.id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_tasks(
+        self,
+        owner_id: Optional[str] = None,
+        status: Optional[str] = None,
+        room_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if owner_id:
+            clauses.append("t.owner_id = ?")
+            params.append(owner_id)
+        if status:
+            clauses.append("t.status = ?")
+            params.append(status)
+        if room_id:
+            clauses.append("t.room_id = ?")
+            params.append(room_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.conn.execute(
+            f"""
+            SELECT t.*,
+                   req.display_name AS requester_name,
+                   ag.display_name AS assignee_name
+            FROM tasks t
+            LEFT JOIN participants req ON req.id = t.requester_id
+            LEFT JOIN participants ag ON ag.id = t.assignee_agent_id
+            {where}
+            ORDER BY t.updated_at DESC
+            """,
+            tuple(params),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_task_status(
+        self,
+        task_id: str,
+        status: str,
+        summary: Optional[str] = None,
+        artifact_ref: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("queued", "pre_processing", "waiting_owner", "accepted", "rejected"):
+            raise ValueError("Invalid task status")
+        existing = self.get_task(task_id)
+        if not existing:
+            return None
+        new_summary = existing["summary"] if summary is None else summary
+        new_artifact = existing["artifact_ref"] if artifact_ref is None else artifact_ref
+        self.conn.execute(
+            "UPDATE tasks SET status = ?, summary = ?, artifact_ref = ?, updated_at = ? WHERE id = ?",
+            (status, new_summary, new_artifact, time.time(), task_id),
+        )
+        self.conn.commit()
+        return self.get_task(task_id)
+
+    # ---------- Audit Logs ----------
+
+    def add_audit_log(
+        self,
+        agent_id: str,
+        room_id: str,
+        caller_id: str,
+        permission_tier: str,
+        prompt_preview: str = "",
+        reply_preview: str = "",
+        duration_ms: int = 0,
+        status: str = "ok",
+    ) -> Dict[str, Any]:
+        now = time.time()
+        cur = self.conn.execute(
+            """
+            INSERT INTO agent_audit_logs
+            (agent_id, room_id, caller_id, permission_tier, prompt_preview, reply_preview, duration_ms, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                agent_id,
+                room_id,
+                caller_id,
+                permission_tier,
+                prompt_preview[:300],
+                reply_preview[:500],
+                int(duration_ms),
+                status,
+                now,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM agent_audit_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def list_audit_logs(self, owner_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        if owner_id:
+            rows = self.conn.execute(
+                """
+                SELECT l.*, ag.display_name AS agent_name, c.display_name AS caller_name
+                FROM agent_audit_logs l
+                LEFT JOIN participants ag ON ag.id = l.agent_id
+                LEFT JOIN participants c ON c.id = l.caller_id
+                WHERE ag.owner_id = ?
+                ORDER BY l.created_at DESC
+                LIMIT ?
+                """,
+                (owner_id, lim),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT l.*, ag.display_name AS agent_name, c.display_name AS caller_name
+                FROM agent_audit_logs l
+                LEFT JOIN participants ag ON ag.id = l.agent_id
+                LEFT JOIN participants c ON c.id = l.caller_id
+                ORDER BY l.created_at DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        return [dict(r) for r in rows]

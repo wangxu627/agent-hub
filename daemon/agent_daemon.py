@@ -1190,6 +1190,10 @@ class PersistentAgentDaemon:
             async with self.semaphore:
                 ack_task: Optional[asyncio.Task[Any]] = None
                 ack_state: Dict[str, bool] = {"sent": False}
+                started_at = time.time()
+                permission_tier = resolve_permission_tier(caller, self.agent_info, latest_msg)
+                audit_status = "ok"
+                final_reply: Optional[str] = None
                 try:
                     if not ws.closed:
                         await ws.send_json({"type": "agent.status", "status": "thinking", "room_id": room_id})
@@ -1229,7 +1233,26 @@ class PersistentAgentDaemon:
                             }
                         )
                         print(f"[Daemon] Sent reply to #{room_id} ({len(final_reply)} chars)", flush=True)
+
+                        if permission_tier == "colleague":
+                            raw_title = (latest_msg.get("content") or "").strip()
+                            task_title = raw_title[:60] + ("..." if len(raw_title) > 60 else "")
+                            artifact_ref = getattr(self.adapter, "last_artifact_ref", "") or ""
+                            await ws.send_json(
+                                {
+                                    "type": "task.upsert",
+                                    "task_id": f"T-{room_id}-{max_seq}",
+                                    "room_id": room_id,
+                                    "source_message_id": latest_msg["id"],
+                                    "title": task_title or "同事咨询/预处理",
+                                    "requester_id": latest_msg.get("sender_id") or "",
+                                    "status": "waiting_owner",
+                                    "summary": final_reply[:400],
+                                    "artifact_ref": artifact_ref,
+                                }
+                            )
                 except Exception as exc:
+                    audit_status = "error"
                     if ack_task and not ack_task.done():
                         ack_task.cancel()
                     print(f"[Daemon] Error handling #{room_id} seq={max_seq}: {exc}", file=sys.stderr, flush=True)
@@ -1248,15 +1271,27 @@ class PersistentAgentDaemon:
                 finally:
                     if ack_task and not ack_task.done():
                         ack_task.cancel()
+                    duration_ms = int((time.time() - started_at) * 1000)
                     self.cursors[room_id] = max(self.cursors.get(room_id, 0), max_seq)
                     self._save_cursors()
                     if not ws.closed:
                         try:
+                            await ws.send_json(
+                                {
+                                    "type": "agent.audit",
+                                    "room_id": room_id,
+                                    "caller_id": str((caller or {}).get("sender_id") or latest_msg.get("sender_id") or ""),
+                                    "permission_tier": permission_tier,
+                                    "prompt_preview": str(latest_msg.get("content") or "")[:200],
+                                    "reply_preview": str(final_reply or "")[:300],
+                                    "duration_ms": duration_ms,
+                                    "status": audit_status,
+                                }
+                            )
                             await ws.send_json({"type": "message.ack", "room_id": room_id, "seq": max_seq})
                             await ws.send_json({"type": "agent.status", "status": "online", "room_id": None})
                         except Exception:
                             pass
-
     async def _refresh_work_ledger_async(self) -> None:
         if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
             return
