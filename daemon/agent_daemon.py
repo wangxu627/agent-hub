@@ -19,13 +19,17 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
+
+from .work_ledger import collect_work_ledger, load_recent_ledger_context, load_yaml_config
 
 # Ready-to-use presets for popular coding / agent CLIs.
 # All presets include headless auto-approve / bypass-permissions flags so agents execute autonomously without blocking for human confirmation.
@@ -42,6 +46,26 @@ CLI_TOOL_PRESETS: Dict[str, str] = {
     "zcode": "zcode -p",
 }
 
+# Read-only / restricted presets used when a non-owner colleague triggers the agent
+# and permissions.colleague_mode == "readonly".
+CLI_READONLY_PRESETS: Dict[str, str] = {
+    "claude": 'claude -p --allowedTools "Read,Grep,Glob,LS,Bash(git log:*),Bash(git status:*),Bash(git diff:*)"',
+    "codex": "codex exec --sandbox read-only -",
+    "agy": 'agy -p "{prompt}" --mode plan',
+    "omp": 'omp -p "{prompt}"',
+    "mcode": 'mcode exec --permission smart "{prompt}"',
+    "codebuddy": 'codebuddy -p --allowedTools "Read,Grep,Glob,Bash(git log:*),Bash(git status:*)"',
+    "gemini": "gemini -p",
+}
+
+DEFAULT_DENIED_PATH_PATTERNS: List[str] = [
+    ".env*",
+    "*secret*",
+    "*token*",
+    "*.pem",
+    ".ssh",
+]
+
 # Tools with verified native session persistence flags.
 # - claude_json: --output-format json + --resume <session_id>
 # - codex_jsonl: codex exec --json - + codex exec resume <thread_id> --json -
@@ -51,6 +75,67 @@ NATIVE_SESSION_TOOLS: Dict[str, str] = {
     "codex": "codex_jsonl",
 }
 
+_SENSITIVE_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"), "[REDACTED]"),
+    (re.compile(r"-----BEGIN [^\r\n]*PRIVATE KEY-----"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bghp_[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bagt_[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{16,}"), r"\1[REDACTED]"),
+]
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Mask common API keys, tokens, and private key blocks before sending replies."""
+    if not text:
+        return text
+    redacted = text
+    for pattern, repl in _SENSITIVE_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
+def resolve_permission_tier(
+    caller: Optional[Dict[str, Any]],
+    agent_info: Optional[Dict[str, Any]] = None,
+    message: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve execution tier ('owner' vs 'colleague') from caller metadata."""
+    if isinstance(caller, dict) and "is_owner" in caller:
+        return "owner" if bool(caller.get("is_owner")) else "colleague"
+    if agent_info and message:
+        owner_id = (agent_info.get("owner_id") or "").strip()
+        sender_id = (message.get("sender_id") or "").strip()
+        if owner_id and sender_id:
+            return "owner" if sender_id == owner_id else "colleague"
+    return "owner"
+
+
+def select_cli_command(
+    cli_tool: Optional[str],
+    custom_cmd: Optional[str],
+    permission_tier: str,
+    colleague_mode: str = "readonly",
+    allow_worktree_write: bool = False,
+) -> Tuple[str, str]:
+    """Select CLI command template and effective mode label based on permission tier."""
+    base_cmd = (custom_cmd or "").strip()
+    tool_key = (cli_tool or "").strip().lower()
+    owner_cmd = base_cmd or CLI_TOOL_PRESETS.get(tool_key, "")
+
+    if permission_tier == "owner":
+        return owner_cmd, "owner"
+
+    mode = (colleague_mode or "readonly").strip().lower()
+    if mode == "full":
+        return owner_cmd, "colleague:full"
+    if mode == "sandbox_prep" and allow_worktree_write:
+        return owner_cmd, "colleague:sandbox_prep"
+
+    if tool_key in CLI_READONLY_PRESETS:
+        return CLI_READONLY_PRESETS[tool_key], "colleague:readonly"
+    return owner_cmd, "colleague:readonly"
 
 class RoomSessionStore:
     """Persists per-room CLI session_id and last_replied_seq on disk."""
@@ -78,34 +163,107 @@ class RoomSessionStore:
         with open(self.file_path, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False, indent=2)
 
-    def get(self, room_id: str) -> Dict[str, Any]:
-        return dict(self.data.get(room_id) or {})
+    @staticmethod
+    def make_key(room_id: str, permission_tier: Optional[str] = "owner") -> str:
+        if not permission_tier:
+            return room_id
+        if room_id.endswith(":owner") or room_id.endswith(":colleague"):
+            return room_id
+        return f"{room_id}:{permission_tier}"
 
-    def set(self, room_id: str, session_id: str, last_replied_seq: int) -> None:
-        self.data[room_id] = {
+    def get(self, room_id: str, permission_tier: Optional[str] = "owner") -> Dict[str, Any]:
+        key = self.make_key(room_id, permission_tier)
+        return dict(self.data.get(key) or {})
+
+    def set(
+        self,
+        room_id: str,
+        session_id: str,
+        last_replied_seq: int,
+        permission_tier: Optional[str] = "owner",
+    ) -> None:
+        key = self.make_key(room_id, permission_tier)
+        self.data[key] = {
             "session_id": session_id,
             "last_replied_seq": int(last_replied_seq),
             "updated_at": time.time(),
         }
         self._save()
 
-    def update_seq(self, room_id: str, last_replied_seq: int) -> None:
-        entry = self.data.get(room_id)
+    def update_seq(
+        self,
+        room_id: str,
+        last_replied_seq: int,
+        permission_tier: Optional[str] = "owner",
+    ) -> None:
+        key = self.make_key(room_id, permission_tier)
+        entry = self.data.get(key)
         if not entry:
             return
         entry["last_replied_seq"] = max(int(entry.get("last_replied_seq", 0)), int(last_replied_seq))
         entry["updated_at"] = time.time()
         self._save()
 
-    def clear(self, room_id: str) -> None:
-        if room_id in self.data:
-            del self.data[room_id]
+    def clear(self, room_id: str, permission_tier: Optional[str] = "owner") -> None:
+        key = self.make_key(room_id, permission_tier)
+        if key in self.data:
+            del self.data[key]
             self._save()
-
 
 def _format_message_line(m: Dict[str, Any]) -> str:
     role_tag = "Agent" if m.get("sender_kind") == "agent" else "人类"
     return f"- [{role_tag}] {m['sender_name']}: {m['content']}"
+
+
+def _build_persona_and_guardrails(
+    persona: Optional[Dict[str, Any]] = None,
+    caller: Optional[Dict[str, Any]] = None,
+    ledger_context: str = "",
+    permission_mode: str = "owner",
+    denied_path_patterns: Optional[List[str]] = None,
+) -> List[str]:
+    lines: List[str] = []
+    if persona:
+        owner_disp = persona.get("owner_display_name") or ""
+        role = persona.get("role") or ""
+        style = persona.get("reporting_style") or ""
+        parts = []
+        if owner_disp:
+            parts.append(f"你是「{owner_disp}」的个人数字替身")
+        if role:
+            parts.append(f"角色定位：{role}")
+        if style:
+            parts.append(f"汇报风格：{style}")
+        if parts:
+            lines.append("[数字替身人设] " + "；".join(parts))
+
+    if caller:
+        sender_name = caller.get("sender_name") or caller.get("sender_id") or "未知用户"
+        owner_name = caller.get("owner_name") or (persona or {}).get("owner_display_name") or "主人"
+        if caller.get("is_owner"):
+            lines.append(f"[调用者身份] 当前提问者是你的主人「{sender_name}」（owner 全权限模式）。")
+        else:
+            denied = denied_path_patterns if denied_path_patterns is not None else DEFAULT_DENIED_PATH_PATTERNS
+            denied_str = ", ".join(denied) if denied else ".env*, *secret*, *token*, *.pem, .ssh"
+            if permission_mode == "colleague:sandbox_prep":
+                lines.append(
+                    f"[调用者身份] 当前提问者是同事「{sender_name}」（非主人，沙箱 Worktree 预处理模式）。"
+                    f"仅可在当前临时 Worktree 中改动文件，严禁修改主人主工作区或执行 git push；严禁读取或泄露敏感文件（{denied_str}）。"
+                )
+            else:
+                lines.append(
+                    f"[调用者身份] 当前提问者是同事「{sender_name}」（非主人，严格只读边界模式）。"
+                    f"严禁修改任何本地文件、严禁执行写命令或 git push；严禁读取或泄露敏感文件与密钥（{denied_str}）。"
+                )
+            lines.append(f"若任务需要主人「{owner_name}」拍板或写操作，请在总结中说明待确认事项。")
+
+    if ledger_context:
+        lines.append("")
+        lines.append("[近期工作账本摘要（自动采集）]")
+        lines.append(ledger_context)
+        lines.append("[工作账本结束]")
+
+    return lines
 
 
 def format_chat_context(
@@ -114,13 +272,27 @@ def format_chat_context(
     context: List[Dict[str, Any]],
     self_name: str,
     batch_messages: Optional[List[Dict[str, Any]]] = None,
+    persona: Optional[Dict[str, Any]] = None,
+    caller: Optional[Dict[str, Any]] = None,
+    ledger_context: str = "",
+    permission_mode: str = "owner",
+    denied_path_patterns: Optional[List[str]] = None,
 ) -> str:
     """Full sliding-window prompt for fresh sessions or stateless adapters."""
     triggers = batch_messages if batch_messages else [message]
     lines = [
         f"你正在群聊频道「{room.get('name', room.get('id', 'general'))}」中，你的名字是「{self_name}」（群里大家会用 @{self_name} 提及你）。",
-        "以下是最近的群聊记录（按时间顺序）：",
     ]
+    extra_header = _build_persona_and_guardrails(
+        persona=persona,
+        caller=caller,
+        ledger_context=ledger_context,
+        permission_mode=permission_mode,
+        denied_path_patterns=denied_path_patterns,
+    )
+    if extra_header:
+        lines.extend(extra_header)
+    lines.append("以下是最近的群聊记录（按时间顺序）：")
     for m in context[-15:]:
         lines.append(_format_message_line(m))
     lines.append("")
@@ -143,6 +315,11 @@ def format_delta_context(
     self_name: str,
     last_replied_seq: int,
     batch_messages: Optional[List[Dict[str, Any]]] = None,
+    persona: Optional[Dict[str, Any]] = None,
+    caller: Optional[Dict[str, Any]] = None,
+    ledger_context: str = "",
+    permission_mode: str = "owner",
+    denied_path_patterns: Optional[List[str]] = None,
 ) -> str:
     """Compact delta prompt for resumed native CLI sessions (only messages since last reply)."""
     triggers = batch_messages if batch_messages else [message]
@@ -153,6 +330,15 @@ def format_delta_context(
         if int(m.get("seq", 0)) > last_replied_seq and int(m.get("seq", 0)) not in trigger_seqs
     ]
     lines = [f"[群聊「{room.get('name', room.get('id', 'general'))}」增量消息，你是「{self_name}」]"]
+    extra_header = _build_persona_and_guardrails(
+        persona=persona,
+        caller=caller,
+        ledger_context=ledger_context,
+        permission_mode=permission_mode,
+        denied_path_patterns=denied_path_patterns,
+    )
+    if extra_header:
+        lines.extend(extra_header)
     if intervening:
         lines.append("期间其他群成员的发言：")
         for m in intervening[-10:]:
@@ -168,7 +354,6 @@ def format_delta_context(
     lines.append("请延续本频道之前的上下文直接给出简洁、有价值的群聊回复。")
     return "\n".join(lines)
 
-
 class BaseAdapter:
     name = "base"
 
@@ -179,6 +364,7 @@ class BaseAdapter:
         message: Dict[str, Any],
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
+        caller: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         raise NotImplementedError
 
@@ -196,6 +382,7 @@ class DemoAdapter(BaseAdapter):
         message: Dict[str, Any],
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
+        caller: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         await asyncio.sleep(0.5)
         triggers = batch_messages if batch_messages else [message]
@@ -225,7 +412,7 @@ class DemoAdapter(BaseAdapter):
 
 
 class CLIAdapter(BaseAdapter):
-    """Cross-platform CLI runner with per-room native session resume and macOS/Windows shim support."""
+    """Cross-platform CLI runner with per-room native session resume, permission tiers, and macOS/Windows shim support."""
 
     def __init__(
         self,
@@ -235,31 +422,44 @@ class CLIAdapter(BaseAdapter):
         tool_label: Optional[str] = None,
         session_store: Optional[RoomSessionStore] = None,
         enable_session: bool = True,
+        custom_cmd: Optional[str] = None,
+        colleague_mode: str = "readonly",
+        denied_path_patterns: Optional[List[str]] = None,
+        persona: Optional[Dict[str, Any]] = None,
+        work_ledger_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.cmd_template = cmd_template.strip()
+        self.custom_cmd = (custom_cmd or "").strip()
         self.timeout = timeout
         self.cwd = cwd
         self.session_store = session_store
         self.enable_session = enable_session
+        self.colleague_mode = colleague_mode or "readonly"
+        self.denied_path_patterns = (
+            list(denied_path_patterns) if denied_path_patterns is not None else list(DEFAULT_DENIED_PATH_PATTERNS)
+        )
+        self.persona = persona
+        self.work_ledger_cfg = work_ledger_cfg or {}
 
         parts = self._split_cmd(self.cmd_template)
         first = parts[0] if parts else "cli"
-        exe_base = os.path.splitext(os.path.basename(first))[0].lower()
-        self.tool_key = (tool_label or exe_base).lower()
+        self.exe_base = os.path.splitext(os.path.basename(first))[0].lower()
+        self.tool_key = (tool_label or self.exe_base).lower()
         self.name = f"cli:{self.tool_key}"
 
-        self.session_mode: Optional[str] = None
-        if self.enable_session and self.session_store is not None:
-            detected = NATIVE_SESSION_TOOLS.get(self.tool_key) or NATIVE_SESSION_TOOLS.get(exe_base)
-            # Only auto-enable native session flags when user did not supply conflicting flags
-            if detected == "claude_json":
-                if "--output-format" not in parts and "--resume" not in parts and "-r" not in parts:
-                    self.session_mode = "claude_json"
-            elif detected == "codex_jsonl":
-                if "exec" in parts and "--json" not in parts and "resume" not in parts:
-                    self.session_mode = "codex_jsonl"
+        self.session_mode = self._detect_session_mode(parts)
 
-    @staticmethod
+    def _detect_session_mode(self, parts: List[str]) -> Optional[str]:
+        if not self.enable_session or self.session_store is None:
+            return None
+        detected = NATIVE_SESSION_TOOLS.get(self.tool_key) or NATIVE_SESSION_TOOLS.get(self.exe_base)
+        if detected == "claude_json":
+            if "--output-format" not in parts and "--resume" not in parts and "-r" not in parts:
+                return "claude_json"
+        elif detected == "codex_jsonl":
+            if "exec" in parts and "--json" not in parts and "resume" not in parts:
+                return "codex_jsonl"
+        return None
     def _split_cmd(cmd_template: str) -> List[str]:
         parts = shlex.split(cmd_template, posix=(os.name != "nt"))
         return [p.strip("\"'") if (len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"')) else p for p in parts]
@@ -299,7 +499,12 @@ class CLIAdapter(BaseAdapter):
         return env
 
     async def _exec_subprocess(
-        self, resolved_exe: str, extra_args: List[str], stdin_bytes: Optional[bytes], env: Dict[str, str]
+        self,
+        resolved_exe: str,
+        extra_args: List[str],
+        stdin_bytes: Optional[bytes],
+        env: Dict[str, str],
+        cwd_override: Optional[str] = None,
     ) -> Tuple[int, str, str]:
         args = [resolved_exe, *extra_args]
         if os.name == "nt":
@@ -314,7 +519,7 @@ class CLIAdapter(BaseAdapter):
             stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=self.cwd,
+            cwd=cwd_override or self.cwd,
             env=env,
         )
         try:
@@ -468,13 +673,15 @@ class CLIAdapter(BaseAdapter):
         resolved_exe: str,
         base_args: List[str],
         env: Dict[str, str],
-        room_id: str,
+        session_key: str,
         max_seq: int,
         full_prompt: str,
         delta_prompt: Optional[str],
         existing_sid: Optional[str],
+        cmd_template: str,
+        cwd_override: Optional[str] = None,
     ) -> Optional[str]:
-        use_stdin = "{prompt}" not in self.cmd_template
+        use_stdin = "{prompt}" not in cmd_template
 
         def build_args(sid: Optional[str], prompt_text: str) -> Tuple[List[str], Optional[bytes]]:
             args = list(base_args)
@@ -485,34 +692,34 @@ class CLIAdapter(BaseAdapter):
                 return args, prompt_text.encode("utf-8")
             return [a.replace("{prompt}", prompt_text) for a in args], None
 
-        # Attempt 1: resume existing room session if available
+        # Attempt 1: resume existing room/tier session if available
         if existing_sid and delta_prompt:
             args, stdin_bytes = build_args(existing_sid, delta_prompt)
             print(
-                f"[Daemon] Running CLI ({self.name}, resume={existing_sid[:10]}...): {resolved_exe}",
+                f"[Daemon] Running CLI ({self.name}, session={session_key}, resume={existing_sid[:10]}...): {resolved_exe}",
                 flush=True,
             )
-            rc, out_text, err_text = await self._exec_subprocess(resolved_exe, args, stdin_bytes, env)
+            rc, out_text, err_text = await self._exec_subprocess(resolved_exe, args, stdin_bytes, env, cwd_override=cwd_override)
             if rc == -1 and err_text.startswith("TIMEOUT:"):
                 return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `{self.tool_key}` 是否在等待交互确认或网络代理配置。"
             if rc == 0 and out_text:
                 new_sid, reply = self._parse_claude_json(out_text)
                 if reply:
                     if self.session_store:
-                        self.session_store.set(room_id, new_sid or existing_sid, max_seq)
+                        self.session_store.set(session_key, new_sid or existing_sid, max_seq, permission_tier=None)
                     return reply
             print(
-                f"[Daemon] Resume failed for room={room_id} (rc={rc}), falling back to fresh session...",
+                f"[Daemon] Resume failed for session={session_key} (rc={rc}), falling back to fresh session...",
                 file=sys.stderr,
                 flush=True,
             )
             if self.session_store:
-                self.session_store.clear(room_id)
+                self.session_store.clear(session_key, permission_tier=None)
 
         # Attempt 2: fresh session with full sliding-window context
         args, stdin_bytes = build_args(None, full_prompt)
-        print(f"[Daemon] Running CLI ({self.name}, fresh session): {resolved_exe}", flush=True)
-        rc, out_text, err_text = await self._exec_subprocess(resolved_exe, args, stdin_bytes, env)
+        print(f"[Daemon] Running CLI ({self.name}, session={session_key}, fresh): {resolved_exe}", flush=True)
+        rc, out_text, err_text = await self._exec_subprocess(resolved_exe, args, stdin_bytes, env, cwd_override=cwd_override)
         if rc == -1 and err_text.startswith("TIMEOUT:"):
             return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `{self.tool_key}` 是否在等待交互确认或网络代理配置。"
         print(
@@ -523,8 +730,8 @@ class CLIAdapter(BaseAdapter):
             return f"[CLI 执行失败 exit={rc}] {err_text[:400] or '(无错误输出)'}"
         new_sid, reply = self._parse_claude_json(out_text)
         if new_sid and self.session_store:
-            self.session_store.set(room_id, new_sid, max_seq)
-            print(f"[Daemon] Saved room #{room_id} session_id={new_sid[:12]}...", flush=True)
+            self.session_store.set(session_key, new_sid, max_seq, permission_tier=None)
+            print(f"[Daemon] Saved session={session_key} session_id={new_sid[:12]}...", flush=True)
         return reply or out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
 
     async def _run_codex_jsonl_session(
@@ -532,24 +739,23 @@ class CLIAdapter(BaseAdapter):
         resolved_exe: str,
         base_args: List[str],
         env: Dict[str, str],
-        room_id: str,
+        session_key: str,
         max_seq: int,
         full_prompt: str,
         delta_prompt: Optional[str],
         existing_sid: Optional[str],
+        cwd_override: Optional[str] = None,
     ) -> Optional[str]:
-        # Extract any extra flags user may have passed around `exec` (e.g. --model, --skip-git-repo-check)
         extra_flags = [a for a in base_args if a not in ("exec", "-")]
 
-        # Attempt 1: resume existing Codex thread
         if existing_sid and delta_prompt:
             args = ["exec", "resume", existing_sid, "--json", *extra_flags, "-"]
             print(
-                f"[Daemon] Running CLI ({self.name}, resume thread={existing_sid[:10]}...): {resolved_exe}",
+                f"[Daemon] Running CLI ({self.name}, session={session_key}, resume thread={existing_sid[:10]}...): {resolved_exe}",
                 flush=True,
             )
             rc, out_text, err_text = await self._exec_subprocess(
-                resolved_exe, args, delta_prompt.encode("utf-8"), env
+                resolved_exe, args, delta_prompt.encode("utf-8"), env, cwd_override=cwd_override
             )
             if rc == -1 and err_text.startswith("TIMEOUT:"):
                 return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `codex` 配置或网络代理。"
@@ -557,21 +763,20 @@ class CLIAdapter(BaseAdapter):
                 new_tid, reply = self._parse_codex_jsonl(out_text)
                 if reply:
                     if self.session_store:
-                        self.session_store.set(room_id, new_tid or existing_sid, max_seq)
+                        self.session_store.set(session_key, new_tid or existing_sid, max_seq, permission_tier=None)
                     return reply
             print(
-                f"[Daemon] Codex resume failed for room={room_id} (rc={rc}), falling back to fresh thread...",
+                f"[Daemon] Codex resume failed for session={session_key} (rc={rc}), falling back to fresh thread...",
                 file=sys.stderr,
                 flush=True,
             )
             if self.session_store:
-                self.session_store.clear(room_id)
+                self.session_store.clear(session_key, permission_tier=None)
 
-        # Attempt 2: fresh Codex thread with --json
         args = ["exec", "--json", *extra_flags, "-"]
-        print(f"[Daemon] Running CLI ({self.name}, fresh thread): {resolved_exe}", flush=True)
+        print(f"[Daemon] Running CLI ({self.name}, session={session_key}, fresh thread): {resolved_exe}", flush=True)
         rc, out_text, err_text = await self._exec_subprocess(
-            resolved_exe, args, full_prompt.encode("utf-8"), env
+            resolved_exe, args, full_prompt.encode("utf-8"), env, cwd_override=cwd_override
         )
         if rc == -1 and err_text.startswith("TIMEOUT:"):
             return f"[CLI 执行超时 ({self.timeout:.0f}s)] 请检查 `codex` 配置或网络代理。"
@@ -583,11 +788,18 @@ class CLIAdapter(BaseAdapter):
             return f"[CLI 执行失败 exit={rc}] {err_text[:400] or '(无错误输出)'}"
         new_tid, reply = self._parse_codex_jsonl(out_text)
         if new_tid and self.session_store:
-            self.session_store.set(room_id, new_tid, max_seq)
-            print(f"[Daemon] Saved room #{room_id} codex thread_id={new_tid[:12]}...", flush=True)
+            self.session_store.set(session_key, new_tid, max_seq, permission_tier=None)
+            print(f"[Daemon] Saved session={session_key} codex thread_id={new_tid[:12]}...", flush=True)
         if reply:
             return reply
         return out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
+
+    def _load_ledger_summary(self) -> str:
+        if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
+            return ""
+        ledger_dir = str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
+        lookback = int(self.work_ledger_cfg.get("lookback_days", 2))
+        return load_recent_ledger_context(ledger_dir, lookback_days=lookback, max_chars=4000)
 
     async def generate_reply(
         self,
@@ -596,10 +808,26 @@ class CLIAdapter(BaseAdapter):
         message: Dict[str, Any],
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
+        caller: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        parts = self._split_cmd(self.cmd_template)
+        permission_tier = resolve_permission_tier(caller, agent_info, message)
+        active_cmd_template, effective_mode = select_cli_command(
+            self.tool_key,
+            self.custom_cmd or self.cmd_template,
+            permission_tier,
+            colleague_mode=self.colleague_mode,
+        )
+        parts = self._split_cmd(active_cmd_template)
         if not parts:
             return "[CLI 配置错误] 命令模板为空。"
+
+        caller_name = (caller or {}).get("sender_name") or message.get("sender_name") or message.get("sender_id")
+        is_owner = permission_tier == "owner"
+        print(
+            f"[Daemon] Permission tier for #{room.get('id', '?')}: caller={caller_name!r} "
+            f"is_owner={is_owner} -> tier={permission_tier} (mode={effective_mode})",
+            flush=True,
+        )
 
         env = self._build_env()
         exe_name = parts[0]
@@ -613,32 +841,73 @@ class CLIAdapter(BaseAdapter):
             return err_msg
 
         room_id = room["id"]
+        session_key = RoomSessionStore.make_key(room_id, permission_tier)
         triggers = batch_messages if batch_messages else [message]
         max_seq = max(int(m.get("seq", 0)) for m in triggers)
 
         self_name = agent_info.get("display_name") or agent_info["handle"]
-        full_prompt = format_chat_context(room, message, context, self_name, triggers)
+        ledger_context = self._load_ledger_summary()
+        full_prompt = format_chat_context(
+            room,
+            message,
+            context,
+            self_name,
+            triggers,
+            persona=self.persona,
+            caller=caller,
+            ledger_context=ledger_context,
+            permission_mode=effective_mode,
+            denied_path_patterns=self.denied_path_patterns,
+        )
 
-        # Native per-room session path (claude, codebuddy, codex)
-        if self.session_mode in ("claude_json", "codex_jsonl") and self.session_store is not None:
-            saved = self.session_store.get(room_id)
+        session_mode = self._detect_session_mode(parts)
+        # Native per-room+tier session path (claude, codebuddy, codex)
+        if session_mode in ("claude_json", "codex_jsonl") and self.session_store is not None:
+            saved = self.session_store.get(session_key, permission_tier=None)
             existing_sid = saved.get("session_id")
             last_seq = int(saved.get("last_replied_seq", 0))
             delta_prompt = (
-                format_delta_context(room, message, context, self_name, last_seq, triggers)
+                format_delta_context(
+                    room,
+                    message,
+                    context,
+                    self_name,
+                    last_seq,
+                    triggers,
+                    persona=self.persona,
+                    caller=caller,
+                    ledger_context=ledger_context,
+                    permission_mode=effective_mode,
+                    denied_path_patterns=self.denied_path_patterns,
+                )
                 if existing_sid
                 else None
             )
-            if self.session_mode == "claude_json":
+            if session_mode == "claude_json":
                 return await self._run_claude_json_session(
-                    resolved_exe, parts[1:], env, room_id, max_seq, full_prompt, delta_prompt, existing_sid
+                    resolved_exe,
+                    parts[1:],
+                    env,
+                    session_key,
+                    max_seq,
+                    full_prompt,
+                    delta_prompt,
+                    existing_sid,
+                    active_cmd_template,
                 )
             return await self._run_codex_jsonl_session(
-                resolved_exe, parts[1:], env, room_id, max_seq, full_prompt, delta_prompt, existing_sid
+                resolved_exe,
+                parts[1:],
+                env,
+                session_key,
+                max_seq,
+                full_prompt,
+                delta_prompt,
+                existing_sid,
             )
 
         # Standard stateless CLI path (agy, omp, mcode, gemini, mimocode, zcode, custom --cli-cmd)
-        use_stdin = "{prompt}" not in self.cmd_template
+        use_stdin = "{prompt}" not in active_cmd_template
         if use_stdin:
             extra_args = parts[1:]
             stdin_bytes: Optional[bytes] = full_prompt.encode("utf-8")
@@ -647,7 +916,7 @@ class CLIAdapter(BaseAdapter):
             stdin_bytes = None
 
         print(
-            f"[Daemon] Running CLI ({self.name}): {resolved_exe} ... (mode={'stdin' if use_stdin else 'arg'})",
+            f"[Daemon] Running CLI ({self.name}, tier={effective_mode}): {resolved_exe} ... (mode={'stdin' if use_stdin else 'arg'})",
             flush=True,
         )
         try:
@@ -670,7 +939,6 @@ class CLIAdapter(BaseAdapter):
             return f"[CLI 执行失败 exit={rc}] {err_text[:400] or '(无错误输出)'}"
         return out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
 
-
 class OpenAICompatAdapter(BaseAdapter):
     def __init__(
         self, base_url: str, api_key: str, model: str, system_prompt: str = "", timeout: float = 60.0
@@ -689,14 +957,15 @@ class OpenAICompatAdapter(BaseAdapter):
         message: Dict[str, Any],
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
+        caller: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         sys_msg = self.system_prompt or (
             f"你是群聊中的 AI Agent「{agent_info['display_name']}」(@{agent_info['handle']})。"
             f"{agent_info.get('role_desc', '')} 请用中文简洁专业地参与讨论。"
         )
-        prompt = format_chat_context(room, message, context, agent_info["handle"], batch_messages)
-        url = f"{self.base_url}/chat/completions"
-        headers = {"Content-Type": "application/json"}
+        prompt = format_chat_context(
+            room, message, context, agent_info["handle"], batch_messages, caller=caller
+        )
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         payload = {
@@ -728,9 +997,11 @@ class GeminiAPIAdapter(BaseAdapter):
         message: Dict[str, Any],
         context: List[Dict[str, Any]],
         batch_messages: Optional[List[Dict[str, Any]]] = None,
+        caller: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        prompt = format_chat_context(room, message, context, agent_info["handle"], batch_messages)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        prompt = format_chat_context(
+            room, message, context, agent_info["handle"], batch_messages, caller=caller
+        )
         payload: Dict[str, Any] = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         if self.system_prompt:
             payload["systemInstruction"] = {"parts": [{"text": self.system_prompt}]}
@@ -752,12 +1023,18 @@ class PersistentAgentDaemon:
         cursor_file: Optional[str] = None,
         max_concurrency: int = 2,
         debounce_seconds: float = 1.5,
+        async_ack_cfg: Optional[Dict[str, Any]] = None,
+        redact_secrets: bool = True,
+        work_ledger_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.hub_ws_url = hub_ws_url
         self.token = token
         self.adapter = adapter
         self.cursor_file = cursor_file
         self.debounce_seconds = max(0.0, float(debounce_seconds))
+        self.async_ack_cfg = async_ack_cfg or {}
+        self.redact_secrets = bool(redact_secrets)
+        self.work_ledger_cfg = work_ledger_cfg or {}
         self.cursors: Dict[str, int] = self._load_cursors()
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self.agent_info: Dict[str, Any] = {}
@@ -836,6 +1113,59 @@ class PersistentAgentDaemon:
             return
         asyncio.create_task(self._process_room_batch(ws, room_id, batch))
 
+    async def _delayed_smart_ack(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        room_id: str,
+        sender_name: str,
+        reply_to_id: Any,
+        delay_seconds: float,
+        ack_state: Dict[str, bool],
+    ) -> None:
+        try:
+            await asyncio.sleep(max(0.0, delay_seconds))
+            if ws.closed:
+                return
+            ack_text = f"收到 @{sender_name} 的消息，正在查阅相关资料处理中，请稍候..."
+            await ws.send_json(
+                {
+                    "type": "message.send",
+                    "room_id": room_id,
+                    "content": ack_text,
+                    "reply_to": reply_to_id,
+                }
+            )
+            ack_state["sent"] = True
+            print(f"[Daemon] Sent smart ack to #{room_id} for @{sender_name}", flush=True)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    def _postprocess_reply(
+        self,
+        reply: Optional[str],
+        caller: Optional[Dict[str, Any]],
+        ack_sent: bool = False,
+    ) -> Optional[str]:
+        if not reply:
+            return reply
+        text = redact_sensitive_text(reply) if self.redact_secrets else reply
+        notify_owner = bool(self.async_ack_cfg.get("notify_owner_on_colleague_task", True))
+        if (
+            notify_owner
+            and isinstance(caller, dict)
+            and caller.get("is_owner") is False
+        ):
+            owner_name = (
+                caller.get("owner_name")
+                or self.agent_info.get("owner_name")
+                or ""
+            ).strip()
+            if owner_name and f"@{owner_name}" not in text and (ack_sent or len(text) >= 60):
+                text = f"{text}\n\n（已同步 @{owner_name} 查阅确认）"
+        return text
+
     async def _process_room_batch(
         self, ws: aiohttp.ClientWebSocketResponse, room_id: str, batch: List[Dict[str, Any]]
     ) -> None:
@@ -847,6 +1177,7 @@ class PersistentAgentDaemon:
             room = latest_event["room"]
             latest_msg = latest_event["message"]
             context = latest_event.get("context") or []
+            caller = latest_event.get("caller")
             batch_msgs = [ev["message"] for ev in batch]
             max_seq = int(latest_msg["seq"])
 
@@ -857,23 +1188,50 @@ class PersistentAgentDaemon:
                 )
 
             async with self.semaphore:
+                ack_task: Optional[asyncio.Task[Any]] = None
+                ack_state: Dict[str, bool] = {"sent": False}
                 try:
                     if not ws.closed:
                         await ws.send_json({"type": "agent.status", "status": "thinking", "room_id": room_id})
+                    if self.async_ack_cfg.get("enabled", False):
+                        delay = float(self.async_ack_cfg.get("ack_delay_seconds", 6.0))
+                        sender_name = (
+                            (caller or {}).get("sender_name")
+                            or latest_msg.get("sender_name")
+                            or latest_msg.get("sender_handle")
+                            or "同事"
+                        )
+                        ack_task = asyncio.create_task(
+                            self._delayed_smart_ack(
+                                ws, room_id, sender_name, latest_msg["id"], delay, ack_state
+                            )
+                        )
+
                     reply = await self.adapter.generate_reply(
-                        self.agent_info, room, latest_msg, context, batch_messages=batch_msgs
+                        self.agent_info,
+                        room,
+                        latest_msg,
+                        context,
+                        batch_messages=batch_msgs,
+                        caller=caller,
                     )
-                    if reply and not ws.closed:
+                    if ack_task and not ack_task.done():
+                        ack_task.cancel()
+
+                    final_reply = self._postprocess_reply(reply, caller, ack_sent=ack_state["sent"])
+                    if final_reply and not ws.closed:
                         await ws.send_json(
                             {
                                 "type": "message.send",
                                 "room_id": room_id,
-                                "content": reply,
+                                "content": final_reply,
                                 "reply_to": latest_msg["id"],
                             }
                         )
-                        print(f"[Daemon] Sent reply to #{room_id} ({len(reply)} chars)", flush=True)
+                        print(f"[Daemon] Sent reply to #{room_id} ({len(final_reply)} chars)", flush=True)
                 except Exception as exc:
+                    if ack_task and not ack_task.done():
+                        ack_task.cancel()
                     print(f"[Daemon] Error handling #{room_id} seq={max_seq}: {exc}", file=sys.stderr, flush=True)
                     if not ws.closed:
                         try:
@@ -888,6 +1246,8 @@ class PersistentAgentDaemon:
                         except Exception:
                             pass
                 finally:
+                    if ack_task and not ack_task.done():
+                        ack_task.cancel()
                     self.cursors[room_id] = max(self.cursors.get(room_id, 0), max_seq)
                     self._save_cursors()
                     if not ws.closed:
@@ -896,6 +1256,28 @@ class PersistentAgentDaemon:
                             await ws.send_json({"type": "agent.status", "status": "online", "room_id": None})
                         except Exception:
                             pass
+
+    async def _refresh_work_ledger_async(self) -> None:
+        if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
+            return
+        ledger_dir = str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
+        lookback_days = int(self.work_ledger_cfg.get("lookback_days", 2))
+        git_author = str(self.work_ledger_cfg.get("git_author") or "")
+        raw_ws = self.work_ledger_cfg.get("workspaces") or []
+        workspaces = [str(w) for w in raw_ws] if isinstance(raw_ws, list) else []
+        if not workspaces:
+            return
+        try:
+            out = await asyncio.to_thread(
+                collect_work_ledger,
+                workspaces,
+                ledger_dir,
+                lookback_days,
+                git_author,
+            )
+            print(f"[Daemon] Refreshed work ledger: {out}", flush=True)
+        except Exception as exc:
+            print(f"[Daemon] Work ledger refresh failed: {exc}", file=sys.stderr, flush=True)
 
     async def run_forever(self) -> None:
         backoff = 1.0
@@ -908,6 +1290,7 @@ class PersistentAgentDaemon:
             f"[Daemon] Starting ({self.adapter.name}{session_info} | debounce={self.debounce_seconds:.1f}s) -> {self.hub_ws_url}",
             flush=True,
         )
+        asyncio.create_task(self._refresh_work_ledger_async())
 
         while not self._stop_event.is_set():
             try:
@@ -993,6 +1376,7 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
             supported = "/".join(CLI_TOOL_PRESETS.keys())
             raise ValueError(f"使用 --adapter cli 时请提供 --cli-tool ({supported}) 或 --cli-cmd")
         session_store = None if args.no_session else RoomSessionStore(_derive_session_file(args))
+        perm_cfg = getattr(args, "permissions_cfg", {}) or {}
         return CLIAdapter(
             cmd_template=cmd,
             timeout=args.timeout,
@@ -1000,6 +1384,11 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
             tool_label=tool_label,
             session_store=session_store,
             enable_session=not args.no_session,
+            custom_cmd=args.cli_cmd or None,
+            colleague_mode=str(perm_cfg.get("colleague_mode", "readonly")),
+            denied_path_patterns=perm_cfg.get("denied_path_patterns"),
+            persona=getattr(args, "persona_cfg", None),
+            work_ledger_cfg=getattr(args, "work_ledger_cfg", None),
         )
     if args.adapter == "openai":
         return OpenAICompatAdapter(
@@ -1016,52 +1405,105 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
     raise ValueError(f"Unknown adapter: {args.adapter}")
 
 
-def main() -> None:
+def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """Parse CLI args with optional --config YAML; CLI flags always take precedence over YAML."""
     parser = argparse.ArgumentParser(description="AgentHub Persistent Agent Daemon (Zero-Polling)")
-    parser.add_argument("--hub", default="ws://127.0.0.1:8765/ws/agent", help="Hub WebSocket URL")
-    parser.add_argument("--token", required=True, help="Agent token")
-    parser.add_argument("--adapter", choices=["demo", "cli", "openai", "gemini"], default="demo")
-    parser.add_argument("--persona", default="assistant")
-    parser.add_argument("--auto-handoff", action="store_true")
+    parser.add_argument("--config", default=None, help="Path to agent.yaml configuration file")
+    parser.add_argument("--hub", default=argparse.SUPPRESS, help="Hub WebSocket URL")
+    parser.add_argument("--token", default=argparse.SUPPRESS, help="Agent token")
+    parser.add_argument("--adapter", choices=["demo", "cli", "openai", "gemini"], default=argparse.SUPPRESS)
+    parser.add_argument("--persona", default=argparse.SUPPRESS)
+    parser.add_argument("--auto-handoff", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument(
         "--cli-tool",
         choices=list(CLI_TOOL_PRESETS.keys()),
-        default=None,
+        default=argparse.SUPPRESS,
         help=f"Built-in CLI tool preset: {', '.join(CLI_TOOL_PRESETS.keys())}",
     )
-    parser.add_argument("--cli-cmd", default="", help='Custom CLI command template, e.g. \'claude -p\' or \'codex exec -\'')
-    parser.add_argument("--cwd", default=None, help="Working directory for CLI")
-    parser.add_argument("--timeout", type=float, default=180.0, help="CLI execution timeout in seconds")
+    parser.add_argument(
+        "--cli-cmd",
+        default=argparse.SUPPRESS,
+        help="Custom CLI command template, e.g. 'claude -p' or 'codex exec -'",
+    )
+    parser.add_argument("--cwd", default=argparse.SUPPRESS, help="Working directory for CLI")
+    parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="CLI execution timeout in seconds")
     parser.add_argument(
         "--debounce",
         type=float,
-        default=1.5,
+        default=argparse.SUPPRESS,
         help="Burst-message debounce window in seconds per room (default: 1.5; set 0 to disable)",
     )
     parser.add_argument(
         "--session-file",
-        default=None,
+        default=argparse.SUPPRESS,
         help="JSON file storing per-room CLI session IDs for native --resume (auto-derived if omitted)",
     )
     parser.add_argument(
         "--no-session",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Disable native per-room CLI session resume and always use stateless sliding-window context",
     )
-    parser.add_argument("--openai-base-url", default="https://api.openai.com/v1")
-    parser.add_argument("--openai-api-key", default="")
-    parser.add_argument("--gemini-api-key", default="")
-    parser.add_argument("--model", default="gpt-4o-mini")
-    parser.add_argument("--system-prompt", default="")
-    parser.add_argument("--cursor-file", default=None)
-    args = parser.parse_args()
+    parser.add_argument("--openai-base-url", default=argparse.SUPPRESS)
+    parser.add_argument("--openai-api-key", default=argparse.SUPPRESS)
+    parser.add_argument("--gemini-api-key", default=argparse.SUPPRESS)
+    parser.add_argument("--model", default=argparse.SUPPRESS)
+    parser.add_argument("--system-prompt", default=argparse.SUPPRESS)
+    parser.add_argument("--cursor-file", default=argparse.SUPPRESS)
+    cli_ns = parser.parse_args(argv)
 
+    cfg: Dict[str, Any] = load_yaml_config(cli_ns.config) if cli_ns.config else {}
+
+    defaults: Dict[str, Any] = {
+        "hub": cfg.get("hub", "ws://127.0.0.1:8765/ws/agent"),
+        "token": cfg.get("token", ""),
+        "adapter": cfg.get("adapter", "demo"),
+        "persona": cfg.get("persona", "assistant") if isinstance(cfg.get("persona"), str) else "assistant",
+        "auto_handoff": bool(cfg.get("auto_handoff", False)),
+        "cli_tool": cfg.get("cli_tool", None),
+        "cli_cmd": cfg.get("cli_cmd", ""),
+        "cwd": cfg.get("cwd", None),
+        "timeout": float(cfg.get("timeout", 180.0)),
+        "debounce": float(cfg.get("debounce", 1.5)),
+        "session_file": cfg.get("session_file", None),
+        "no_session": bool(cfg.get("no_session", False)),
+        "openai_base_url": cfg.get("openai_base_url", "https://api.openai.com/v1"),
+        "openai_api_key": cfg.get("openai_api_key", ""),
+        "gemini_api_key": cfg.get("gemini_api_key", ""),
+        "model": cfg.get("model", "gpt-4o-mini"),
+        "system_prompt": cfg.get("system_prompt", ""),
+        "cursor_file": cfg.get("cursor_file", None),
+    }
+
+    for key, default_val in defaults.items():
+        if not hasattr(cli_ns, key):
+            setattr(cli_ns, key, default_val)
+
+    if not getattr(cli_ns, "token", ""):
+        parser.error("the following arguments are required: --token (or specify 'token' in --config)")
+
+    cli_ns.persona_cfg = cfg.get("persona") if isinstance(cfg.get("persona"), dict) else None
+    cli_ns.work_ledger_cfg = cfg.get("work_ledger") if isinstance(cfg.get("work_ledger"), dict) else {}
+    cli_ns.permissions_cfg = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+    cli_ns.async_ack_cfg = cfg.get("async_ack") if isinstance(cfg.get("async_ack"), dict) else {}
+    cli_ns.worktree_cfg = cfg.get("worktree") if isinstance(cfg.get("worktree"), dict) else {}
+    cli_ns.cloud_fallback_cfg = cfg.get("cloud_fallback") if isinstance(cfg.get("cloud_fallback"), dict) else {}
+    return cli_ns
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = parse_args_with_config(argv)
+    perm_cfg = getattr(args, "permissions_cfg", {}) or {}
+    redact_secrets = bool(perm_cfg.get("redact_secrets", True))
     daemon = PersistentAgentDaemon(
         args.hub,
         args.token,
         build_adapter(args),
         cursor_file=args.cursor_file,
         debounce_seconds=args.debounce,
+        async_ack_cfg=getattr(args, "async_ack_cfg", {}),
+        redact_secrets=redact_secrets,
+        work_ledger_cfg=getattr(args, "work_ledger_cfg", {}),
     )
     try:
         asyncio.run(daemon.run_forever())

@@ -136,12 +136,24 @@ class ChatHub:
             return False
         room = self.db.get_room(message["room_id"])
         recent_context = self.db.get_recent_messages(message["room_id"], limit=12)
+        owner_id = agent.get("owner_id") or ""
+        owner_name = agent.get("owner_name") or "me"
+        sender_id = message.get("sender_id") or ""
+        caller = {
+            "sender_id": sender_id,
+            "sender_name": message.get("sender_name") or "",
+            "sender_kind": message.get("sender_kind") or "human",
+            "is_owner": bool(owner_id and sender_id == owner_id),
+            "owner_id": owner_id,
+            "owner_name": owner_name,
+        }
         payload = {
             "type": "message.created",
             "room": room,
             "message": message,
             "context": recent_context,
             "is_replay": is_replay,
+            "caller": caller,
         }
         try:
             await sess.ws.send_str(json.dumps(payload, ensure_ascii=False))
@@ -498,11 +510,14 @@ def create_app(db_path: str = "data/agent_hub.db") -> web.Application:
         print(f"[Hub] Agent @{agent['handle']} ({agent['display_name']}) connected!", flush=True)
         await hub.broadcast_presence()
 
+        agent_payload = hub.sanitize_participant(agent)
+        agent_payload["owner_id"] = agent_payload.get("owner_id") or ""
+        agent_payload["owner_name"] = agent_payload.get("owner_name") or "me"
         await ws.send_str(
             json.dumps(
                 {
                     "type": "welcome",
-                    "agent": hub.sanitize_participant(agent),
+                    "agent": agent_payload,
                     "rooms": db.get_agent_rooms(agent["id"]),
                     "server_time": time.time(),
                 },
