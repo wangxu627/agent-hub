@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from pathlib import Path
 
+import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 
 from server.app import create_app
@@ -299,14 +300,37 @@ def test_admin_account_creation_and_identity_switch_restriction(tmp_path: Path) 
                 assert (await r_adm_setpw.json())["user"]["has_password"] is True
 
                 # Alice can now log in with the admin-assigned password
-                alice_client = TestClient(server)
-                await alice_client.start_server()
-                try:
-                    r_alice_login = await alice_client.post("/api/auth/login", json={"handle": "alice", "password": "alice123"})
+                async with aiohttp.ClientSession() as alice_sess:
+                    r_alice_login = await alice_sess.post(
+                        server.make_url("/api/auth/login"),
+                        json={"handle": "alice", "password": "alice123"},
+                    )
                     assert r_alice_login.status == 200
                     assert (await r_alice_login.json())["user"]["id"] == "user-alice"
-                finally:
-                    await alice_client.close()
+                # Bob creates a bot, then admin deletes Bob -> both Bob and Bob's bot are deleted
+                r_bob_bot = await bob_client.post(
+                    "/api/agents",
+                    json={"display_name": "BobCascadeBot", "room_ids": ["general"]},
+                )
+                assert r_bob_bot.status == 201
+                bob_bot_id = (await r_bob_bot.json())["agent"]["id"]
+
+                # Non-admin (Charlie) CANNOT delete Bob -> 403
+                r_charlie_del = await charlie_client.delete(f"/api/admin/users/{bob_user['id']}")
+                assert r_charlie_del.status == 403
+
+                # Admin CANNOT delete self -> 400
+                r_adm_self = await admin_client.delete(f"/api/admin/users/{adm_user['id']}")
+                assert r_adm_self.status == 400
+
+                # Admin deletes Bob -> deletes Bob AND Bob's bot
+                r_adm_del = await admin_client.delete(f"/api/admin/users/{bob_user['id']}")
+                assert r_adm_del.status == 200
+                del_payload = await r_adm_del.json()
+                assert del_payload["deleted_user"] == bob_user["id"]
+                assert bob_bot_id in del_payload["deleted_agents"]
+                assert app["db"].get_participant_by_id(bob_user["id"]) is None
+                assert app["db"].get_participant_by_id(bob_bot_id) is None
             finally:
                 await admin_client.close()
                 await bob_client.close()

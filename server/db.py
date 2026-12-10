@@ -401,6 +401,24 @@ class Database:
         self.conn.commit()
         return True
 
+    def delete_human(self, user_id: str) -> tuple[bool, List[str]]:
+        existing = self.get_participant_by_id(user_id)
+        if not existing or existing["kind"] != "human":
+            return False, []
+        owned_agents = self.list_agents_by_owner(user_id)
+        deleted_agent_ids = [ag["id"] for ag in owned_agents]
+        for aid in deleted_agent_ids:
+            self.conn.execute("DELETE FROM agent_cursors WHERE agent_id = ?", (aid,))
+            self.conn.execute("DELETE FROM agent_summaries WHERE agent_id = ?", (aid,))
+            self.conn.execute("DELETE FROM room_members WHERE participant_id = ?", (aid,))
+            self.conn.execute("DELETE FROM participants WHERE id = ? AND kind = 'agent'", (aid,))
+        self.conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
+        self.conn.execute("DELETE FROM tasks WHERE owner_id = ?", (user_id,))
+        self.conn.execute("DELETE FROM room_members WHERE participant_id = ?", (user_id,))
+        self.conn.execute("DELETE FROM participants WHERE id = ? AND kind = 'human'", (user_id,))
+        self.conn.commit()
+        return True, deleted_agent_ids
+
     def get_agent_rooms(self, agent_id: str) -> List[str]:
         rows = self.conn.execute(
             "SELECT room_id FROM room_members WHERE participant_id = ?", (agent_id,)

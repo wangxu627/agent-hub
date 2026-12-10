@@ -546,6 +546,34 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
         updated = db.get_participant_by_id(target_id)
         await hub.broadcast_presence()
         return web.json_response({"ok": True, "user": hub.sanitize_participant(updated)})  # type: ignore[arg-type]
+
+    async def admin_delete_user(request: web.Request) -> web.Response:
+        user, err_resp = _require_password_user(request)
+        if err_resp:
+            return err_resp
+        if resolved_auth_mode == "password" and (not user or not user.get("is_admin")):
+            return web.json_response({"error": "仅管理员可以删除用户"}, status=403)
+        target_id = request.match_info["user_id"]
+        if user and target_id == user["id"]:
+            return web.json_response({"error": "不能删除当前登录的管理员账号"}, status=400)
+        if target_id == "user-owner":
+            return web.json_response({"error": "不能删除系统默认群主账号"}, status=400)
+        target = db.get_participant_by_id(target_id)
+        if not target or target["kind"] != "human":
+            return web.json_response({"error": "用户不存在"}, status=404)
+        ok, deleted_agent_ids = db.delete_human(target_id)
+        if not ok:
+            return web.json_response({"error": "用户不存在"}, status=404)
+        for aid in deleted_agent_ids:
+            sess = hub.agent_sessions.pop(aid, None)
+            if sess and not sess.ws.closed:
+                try:
+                    await sess.ws.close(code=4001, message=b"Owner account deleted")
+                except Exception:
+                    pass
+        await hub.broadcast_presence()
+        await hub.broadcast_rooms()
+        return web.json_response({"deleted_user": target_id, "deleted_agents": deleted_agent_ids})
     async def list_room_messages(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
         after_seq = int(request.query.get("after_seq", "0"))
@@ -1073,6 +1101,7 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     app.router.add_post("/api/rooms/{room_id}/messages", post_message)
     app.router.add_post("/api/agents", create_agent)
     app.router.add_post("/api/admin/users/{user_id}/password", admin_set_user_password)
+    app.router.add_delete("/api/admin/users/{user_id}", admin_delete_user)
     app.router.add_get("/api/agents/{agent_id}", get_agent_detail)
     app.router.add_patch("/api/agents/{agent_id}", update_agent)
     app.router.add_delete("/api/agents/{agent_id}", delete_agent)
