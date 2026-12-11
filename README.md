@@ -63,6 +63,8 @@ uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --toke
 
 ## 4. 本地多源工作记忆收集与问答引擎（Collector）
 
+> 详细架构设计与使用指南见：[docs/WORK_COLLECTOR_DESIGN_AND_GUIDE.md](docs/WORK_COLLECTOR_DESIGN_AND_GUIDE.md)
+
 自动发现本机已安装的 AI Agent（WorkBuddy / CodeBuddy / MiniMax Code / Antigravity / OMP / Claude Code / Codex / ZCode / GitHub Copilot CLI / OpenCode）、MCP 与 Git 仓库，增量采集历史工作、每日/每周汇报与项目状态卡（存入 `~/.agenthub/collector/memory.db`），支持本机直接汇报问答及融合入 AgentHub 数字替身。
 
 ```bash
