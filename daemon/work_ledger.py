@@ -175,39 +175,77 @@ def collect_work_ledger(
 
 
 def load_recent_ledger_context(
-    ledger_dir: str,
+    ledger_dir: Optional[str] = None,
     lookback_days: int = 2,
     max_chars: int = 4000,
+    scope: str = "owner",
+    query: str = "",
+    collector_dir: Optional[str] = None,
 ) -> str:
-    if not ledger_dir or max_chars <= 0:
-        return ""
-    base_dir = Path(ledger_dir).expanduser()
-    if not base_dir.exists():
+    if max_chars <= 0 or (not ledger_dir and not collector_dir):
         return ""
 
+    scope_norm = "colleague" if scope == "colleague" else "owner"
     sections: List[str] = []
+    daily_sections: List[str] = []
 
-    active_tasks_path = base_dir / "active_tasks.md"
-    if active_tasks_path.is_file():
-        try:
-            active_text = active_tasks_path.read_text(encoding="utf-8", errors="replace").strip()
-            if active_text:
-                sections.append(f"## Active Tasks ({active_tasks_path.name})\n{active_text}")
-        except Exception:
-            pass
+    if ledger_dir:
+        base_dir = Path(ledger_dir).expanduser()
+        if base_dir.exists():
+            active_tasks_path = base_dir / "active_tasks.md"
+            if active_tasks_path.is_file():
+                try:
+                    active_text = active_tasks_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if active_text:
+                        sections.append(f"## Active Tasks ({active_tasks_path.name})\n{active_text}")
+                except Exception:
+                    pass
 
-    daily_dir = base_dir / "daily"
-    if daily_dir.is_dir():
-        daily_files = sorted(daily_dir.glob("*.md"), key=lambda p: p.name, reverse=True)
-        for p in daily_files[: max(1, int(lookback_days))]:
+            daily_dir = base_dir / "daily"
+            if daily_dir.is_dir():
+                daily_files = sorted(daily_dir.glob("*.md"), key=lambda p: p.name, reverse=True)
+                for p in daily_files[: max(1, int(lookback_days))]:
+                    try:
+                        txt = p.read_text(encoding="utf-8", errors="replace").strip()
+                        if txt:
+                            daily_sections.append(txt)
+                    except Exception:
+                        continue
+
+    if collector_dir:
+        col_dir = Path(collector_dir).expanduser()
+        col_db = col_dir / "memory.db"
+        if col_db.is_file():
             try:
-                txt = p.read_text(encoding="utf-8", errors="replace").strip()
-                if txt:
-                    sections.append(txt)
-            except Exception:
-                continue
+                from .collector.config import CollectorConfig
+                from .collector.state_store import CollectorStateStore
+                from .collector.summarizer import CollectorSummarizer
 
+                store = CollectorStateStore(col_dir)
+                summarizer = CollectorSummarizer(store, CollectorConfig(data_dir=str(col_dir)))
+                bundle, _ = summarizer.build_context_bundle(
+                    question=query,
+                    scope=scope_norm,
+                    days=max(1, int(lookback_days)),
+                    max_chars=max(1000, max_chars - 400),
+                )
+                if bundle:
+                    sections.append(f"## 本地多源工作记忆 ({scope_norm})\n{bundle}")
+            except Exception:
+                pass
+
+    sections.extend(daily_sections)
     combined = "\n\n---\n\n".join(sections).strip()
+    if not combined:
+        return ""
+
+    try:
+        from .collector.privacy import redact_sensitive_text
+
+        combined = redact_sensitive_text(combined)
+    except Exception:
+        pass
+
     if len(combined) > max_chars:
         suffix = "\n...(ledger truncated)"
         keep = max(0, max_chars - len(suffix))

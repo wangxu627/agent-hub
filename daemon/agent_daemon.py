@@ -58,6 +58,7 @@ CLI_READONLY_PRESETS: Dict[str, str] = {
     "mcode": 'mcode exec --permission smart "{prompt}"',
     "codebuddy": 'codebuddy -p --allowedTools "Read,Grep,Glob,Bash(git log:*),Bash(git status:*)"',
     "gemini": "gemini -p",
+    "zcode": "zcode -p",
 }
 
 DEFAULT_DENIED_PATH_PATTERNS: List[str] = [
@@ -434,6 +435,8 @@ class CLIAdapter(BaseAdapter):
         persona: Optional[Dict[str, Any]] = None,
         work_ledger_cfg: Optional[Dict[str, Any]] = None,
         worktree_cfg: Optional[Dict[str, Any]] = None,
+        cli_model: Optional[str] = None,
+        collector_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.cmd_template = cmd_template.strip()
         self.custom_cmd = (custom_cmd or "").strip()
@@ -448,6 +451,8 @@ class CLIAdapter(BaseAdapter):
         self.persona = persona
         self.work_ledger_cfg = work_ledger_cfg or {}
         self.worktree_cfg = worktree_cfg or {}
+        self.cli_model = (cli_model or "").strip() or None
+        self.collector_cfg = collector_cfg or {}
         self.last_artifact_ref: str = ""
 
         parts = self._split_cmd(self.cmd_template)
@@ -474,6 +479,26 @@ class CLIAdapter(BaseAdapter):
     def _split_cmd(cmd_template: str) -> List[str]:
         parts = shlex.split(cmd_template, posix=(os.name != "nt"))
         return [p.strip("\"'") if (len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"')) else p for p in parts]
+
+    @staticmethod
+    def _inject_model_args(parts: List[str], tool_key: str, cli_model: Optional[str]) -> List[str]:
+        model = (cli_model or "").strip()
+        if not model or not parts:
+            return parts
+        if "--model" in parts or "-m" in parts:
+            return parts
+        out = list(parts)
+        if tool_key in ("omp", "claude"):
+            flag_pair = ["--model", model]
+        elif tool_key in ("codex", "gemini"):
+            flag_pair = ["-m", model]
+        else:
+            return out
+        for anchor in ("{prompt}", "-"):
+            if anchor in out:
+                idx = out.index(anchor)
+                return out[:idx] + flag_pair + out[idx:]
+        return out + flag_pair
 
     @staticmethod
     def _build_env() -> Dict[str, str]:
@@ -858,12 +883,30 @@ class CLIAdapter(BaseAdapter):
         if reply:
             return reply
         return out_text or (f"[CLI 无标准输出] {err_text[:300]}" if err_text else None)
-    def _load_ledger_summary(self) -> str:
-        if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
+    def _load_ledger_summary(self, scope: str = "owner", query: str = "") -> str:
+        wl_enabled = bool(self.work_ledger_cfg and self.work_ledger_cfg.get("enabled"))
+        col_enabled = bool(self.collector_cfg and self.collector_cfg.get("enabled"))
+        if not wl_enabled and not col_enabled:
             return ""
-        ledger_dir = str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
-        lookback = int(self.work_ledger_cfg.get("lookback_days", 2))
-        return load_recent_ledger_context(ledger_dir, lookback_days=lookback, max_chars=4000)
+        ledger_dir = (
+            str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
+            if wl_enabled
+            else None
+        )
+        collector_dir: Optional[str] = None
+        if col_enabled:
+            collector_dir = str(self.collector_cfg.get("data_dir") or os.path.join("~", ".agenthub", "collector"))
+        elif self.work_ledger_cfg.get("collector_dir"):
+            collector_dir = str(self.work_ledger_cfg.get("collector_dir"))
+        lookback = int(self.collector_cfg.get("lookback_days") or self.work_ledger_cfg.get("lookback_days", 2))
+        return load_recent_ledger_context(
+            ledger_dir=ledger_dir,
+            lookback_days=lookback,
+            max_chars=4500,
+            scope=scope,
+            query=query,
+            collector_dir=collector_dir,
+        )
 
     async def generate_reply(
         self,
@@ -910,7 +953,7 @@ class CLIAdapter(BaseAdapter):
             colleague_mode=self.colleague_mode,
             allow_worktree_write=allow_wt_write,
         )
-        parts = self._split_cmd(active_cmd_template)
+        parts = self._inject_model_args(self._split_cmd(active_cmd_template), self.tool_key, self.cli_model)
         if not parts:
             return "[CLI 配置错误] 命令模板为空。"
 
@@ -937,7 +980,7 @@ class CLIAdapter(BaseAdapter):
         self_name = agent_info.get("display_name") or agent_info["handle"]
         if progress_cb and not wt_info:
             await progress_cb("正在加载本地工作账本与频道上下文...")
-        ledger_context = self._load_ledger_summary()
+        ledger_context = self._load_ledger_summary(scope=permission_tier, query=triggers_text)
         full_prompt = format_chat_context(
             room,
             message,
@@ -1166,6 +1209,7 @@ class PersistentAgentDaemon:
         redact_secrets: bool = True,
         work_ledger_cfg: Optional[Dict[str, Any]] = None,
         cloud_fallback_cfg: Optional[Dict[str, Any]] = None,
+        collector_cfg: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.hub_ws_url = normalize_hub_ws_url(hub_ws_url)
         self.token = token
@@ -1176,6 +1220,7 @@ class PersistentAgentDaemon:
         self.redact_secrets = bool(redact_secrets)
         self.work_ledger_cfg = work_ledger_cfg or {}
         self.cloud_fallback_cfg = cloud_fallback_cfg or {}
+        self.collector_cfg = collector_cfg or {}
         self.cursors: Dict[str, int] = self._load_cursors()
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self._stop_event = asyncio.Event()
@@ -1456,9 +1501,28 @@ class PersistentAgentDaemon:
         agent_id = (self.agent_info or {}).get("id")
         if not agent_id:
             return
-        ledger_dir = str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
-        lookback = int(self.work_ledger_cfg.get("lookback_days", 2))
-        raw_summary = load_recent_ledger_context(ledger_dir, lookback_days=lookback, max_chars=4000)
+        wl_enabled = bool(self.work_ledger_cfg and self.work_ledger_cfg.get("enabled"))
+        col_enabled = bool(self.collector_cfg and self.collector_cfg.get("enabled"))
+        if not wl_enabled and not col_enabled:
+            return
+        ledger_dir = (
+            str(self.work_ledger_cfg.get("ledger_dir") or os.path.join("~", ".agenthub", "ledger"))
+            if wl_enabled
+            else None
+        )
+        collector_dir: Optional[str] = None
+        if col_enabled:
+            collector_dir = str(self.collector_cfg.get("data_dir") or os.path.join("~", ".agenthub", "collector"))
+        elif self.work_ledger_cfg.get("collector_dir"):
+            collector_dir = str(self.work_ledger_cfg.get("collector_dir"))
+        lookback = int(self.collector_cfg.get("lookback_days") or self.work_ledger_cfg.get("lookback_days", 2))
+        raw_summary = load_recent_ledger_context(
+            ledger_dir=ledger_dir,
+            lookback_days=lookback,
+            max_chars=4000,
+            scope="colleague",
+            collector_dir=collector_dir,
+        )
         if not raw_summary:
             return
         redacted = redact_sensitive_text(raw_summary)
@@ -1500,6 +1564,44 @@ class PersistentAgentDaemon:
         except Exception as exc:
             print(f"[Daemon] Work ledger refresh failed: {exc}", file=sys.stderr, flush=True)
 
+    async def _collector_daemon_loop(self) -> None:
+        if not self.collector_cfg or not self.collector_cfg.get("enabled") or not self.collector_cfg.get("auto_run"):
+            return
+        from .collector.config import load_collector_config
+        from .collector.daemon_loop import CollectorEngine
+
+        cfg_file = self.collector_cfg.get("config_file")
+        cfg = load_collector_config(cfg_file)
+        if self.collector_cfg.get("data_dir"):
+            cfg.data_dir = str(self.collector_cfg["data_dir"])
+        if self.collector_cfg.get("lookback_days"):
+            cfg.lookback_days = int(self.collector_cfg["lookback_days"])
+        if self.collector_cfg.get("collect_interval_minutes"):
+            cfg.collect_interval_minutes = max(1, int(self.collector_cfg["collect_interval_minutes"]))
+        if self.collector_cfg.get("summarize_interval_minutes"):
+            cfg.summarize_interval_minutes = max(5, int(self.collector_cfg["summarize_interval_minutes"]))
+
+        engine = CollectorEngine(config=cfg)
+        collect_sec = max(60, cfg.collect_interval_minutes * 60)
+        summarize_sec = max(300, cfg.summarize_interval_minutes * 60)
+        last_collect = 0.0
+        last_summarize = 0.0
+        while not self._stop_event.is_set():
+            now = time.time()
+            try:
+                if now - last_collect >= collect_sec:
+                    res = await asyncio.to_thread(engine.collect_once)
+                    last_collect = now
+                    print(f"[Daemon] Collector refreshed {res['collected_count']} event(s)", flush=True)
+                if now - last_summarize >= summarize_sec:
+                    digest = await asyncio.to_thread(engine.summarizer.summarize_date, None, True)
+                    last_summarize = now
+                    print(f"[Daemon] Collector digested {digest.period_key} ({digest.event_count} events)", flush=True)
+                    await self._sync_cloud_fallback_summary()
+            except Exception as exc:
+                print(f"[Daemon] Collector loop warning: {exc}", file=sys.stderr, flush=True)
+            await asyncio.sleep(30)
+
     async def run_forever(self) -> None:
         backoff = 1.0
         sep = "&" if "?" in self.hub_ws_url else "?"
@@ -1512,6 +1614,8 @@ class PersistentAgentDaemon:
             flush=True,
         )
         asyncio.create_task(self._refresh_work_ledger_async())
+        if self.collector_cfg.get("enabled") and self.collector_cfg.get("auto_run"):
+            asyncio.create_task(self._collector_daemon_loop())
 
         while not self._stop_event.is_set():
             try:
@@ -1612,6 +1716,8 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
             persona=getattr(args, "persona_cfg", None),
             work_ledger_cfg=getattr(args, "work_ledger_cfg", None),
             worktree_cfg=getattr(args, "worktree_cfg", None),
+            cli_model=getattr(args, "cli_model", None),
+            collector_cfg=getattr(args, "collector_cfg", None),
         )
     if args.adapter == "openai":
         return OpenAICompatAdapter(
@@ -1647,6 +1753,11 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
         "--cli-cmd",
         default=argparse.SUPPRESS,
         help="Custom CLI command template, e.g. 'claude -p' or 'codex exec -'",
+    )
+    parser.add_argument(
+        "--cli-model",
+        default=argparse.SUPPRESS,
+        help="Optional model override for CLI adapter (e.g. for omp/claude/codex)",
     )
     parser.add_argument("--cwd", default=argparse.SUPPRESS, help="Working directory for CLI")
     parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="CLI execution timeout in seconds")
@@ -1685,6 +1796,7 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
         "auto_handoff": bool(cfg.get("auto_handoff", False)),
         "cli_tool": cfg.get("cli_tool", None),
         "cli_cmd": cfg.get("cli_cmd", ""),
+        "cli_model": cfg.get("cli_model", cfg.get("model") if cfg.get("adapter") == "cli" and "model" in cfg else None),
         "cwd": cfg.get("cwd", None),
         "timeout": float(cfg.get("timeout", 180.0)),
         "debounce": float(cfg.get("debounce", 1.5)),
@@ -1707,6 +1819,7 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
 
     cli_ns.persona_cfg = cfg.get("persona") if isinstance(cfg.get("persona"), dict) else None
     cli_ns.work_ledger_cfg = cfg.get("work_ledger") if isinstance(cfg.get("work_ledger"), dict) else {}
+    cli_ns.collector_cfg = cfg.get("collector") if isinstance(cfg.get("collector"), dict) else {}
     cli_ns.permissions_cfg = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
     cli_ns.async_ack_cfg = cfg.get("async_ack") if isinstance(cfg.get("async_ack"), dict) else {}
     cli_ns.worktree_cfg = cfg.get("worktree") if isinstance(cfg.get("worktree"), dict) else {}
@@ -1728,6 +1841,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         redact_secrets=redact_secrets,
         work_ledger_cfg=getattr(args, "work_ledger_cfg", {}),
         cloud_fallback_cfg=getattr(args, "cloud_fallback_cfg", {}),
+        collector_cfg=getattr(args, "collector_cfg", {}),
     )
     try:
         asyncio.run(daemon.run_forever())
