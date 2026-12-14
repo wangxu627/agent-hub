@@ -1,0 +1,172 @@
+"""Configuration loader and one-click auto-discovery initializer for the local collector."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+from .privacy import DEFAULT_COLLECTOR_DIR, DEFAULT_DENIED_PATH_PATTERNS
+from .scanner import Scanner
+
+DEFAULT_CLI_TOOL = "omp"
+DEFAULT_CLI_MODEL = "dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017"
+DEFAULT_CONFIG_PATH = DEFAULT_COLLECTOR_DIR / "collector.yaml"
+
+
+@dataclass
+class CollectorConfig:
+    data_dir: str = str(DEFAULT_COLLECTOR_DIR)
+    cli_tool: str = DEFAULT_CLI_TOOL
+    model: str = DEFAULT_CLI_MODEL
+    cli_cmd: str = ""
+    timeout: float = 120.0
+    collect_interval_minutes: int = 30
+    summarize_interval_minutes: int = 120
+    lookback_days: int = 2
+    enabled_agents: List[str] = field(
+        default_factory=lambda: [
+            "workbuddy",
+            "codebuddy",
+            "mcode",
+            "agy",
+            "omp",
+            "claude",
+            "codex",
+            "zcode",
+            "copilot",
+            "opencode",
+        ]
+    )
+    git_enabled: bool = True
+    git_author: str = ""
+    workspaces: List[str] = field(default_factory=list)
+    auto_discover_workspaces: bool = True
+    doc_dirs: List[str] = field(default_factory=list)
+    mcp_enabled: bool = False
+    mcp_servers: List[str] = field(default_factory=list)
+    owner_name: str = "我"
+    role: str = "工程师"
+    reporting_style: str = "简洁、条理清晰、按项目分点汇总进展、关键结论与下一步"
+    denied_path_patterns: List[str] = field(default_factory=lambda: list(DEFAULT_DENIED_PATH_PATTERNS))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "data_dir": self.data_dir,
+            "summarizer": {
+                "cli_tool": self.cli_tool,
+                "model": self.model,
+                "cli_cmd": self.cli_cmd,
+                "timeout": self.timeout,
+            },
+            "schedule": {
+                "collect_interval_minutes": self.collect_interval_minutes,
+                "summarize_interval_minutes": self.summarize_interval_minutes,
+                "lookback_days": self.lookback_days,
+            },
+            "sources": {
+                "enabled_agents": self.enabled_agents,
+                "git_enabled": self.git_enabled,
+                "git_author": self.git_author,
+                "workspaces": self.workspaces,
+                "auto_discover_workspaces": self.auto_discover_workspaces,
+                "doc_dirs": self.doc_dirs,
+                "mcp_enabled": self.mcp_enabled,
+                "mcp_servers": self.mcp_servers,
+            },
+            "persona": {
+                "owner_name": self.owner_name,
+                "role": self.role,
+                "reporting_style": self.reporting_style,
+            },
+            "privacy": {
+                "denied_path_patterns": self.denied_path_patterns,
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "CollectorConfig":
+        summ = raw.get("summarizer") if isinstance(raw.get("summarizer"), dict) else {}
+        sched = raw.get("schedule") if isinstance(raw.get("schedule"), dict) else {}
+        srcs = raw.get("sources") if isinstance(raw.get("sources"), dict) else {}
+        pers = raw.get("persona") if isinstance(raw.get("persona"), dict) else {}
+        priv = raw.get("privacy") if isinstance(raw.get("privacy"), dict) else {}
+
+        return cls(
+            data_dir=str(raw.get("data_dir") or DEFAULT_COLLECTOR_DIR),
+            cli_tool=str(summ.get("cli_tool") or DEFAULT_CLI_TOOL),
+            model=str(summ.get("model") if "model" in summ else DEFAULT_CLI_MODEL),
+            cli_cmd=str(summ.get("cli_cmd") or ""),
+            timeout=float(summ.get("timeout", 120.0)),
+            collect_interval_minutes=max(1, int(sched.get("collect_interval_minutes", 30))),
+            summarize_interval_minutes=max(5, int(sched.get("summarize_interval_minutes", 120))),
+            lookback_days=max(1, int(sched.get("lookback_days", 2))),
+            enabled_agents=[str(x) for x in (srcs.get("enabled_agents") or cls().enabled_agents)],
+            git_enabled=bool(srcs.get("git_enabled", True)),
+            git_author=str(srcs.get("git_author") or ""),
+            workspaces=[str(x) for x in (srcs.get("workspaces") or [])],
+            auto_discover_workspaces=bool(srcs.get("auto_discover_workspaces", True)),
+            doc_dirs=[str(x) for x in (srcs.get("doc_dirs") or [])],
+            mcp_enabled=bool(srcs.get("mcp_enabled", False)),
+            mcp_servers=[str(x) for x in (srcs.get("mcp_servers") or [])],
+            owner_name=str(pers.get("owner_name") or "我"),
+            role=str(pers.get("role") or "工程师"),
+            reporting_style=str(
+                pers.get("reporting_style") or "简洁、条理清晰、按项目分点汇总进展、关键结论与下一步"
+            ),
+            denied_path_patterns=[
+                str(x) for x in (priv.get("denied_path_patterns") or DEFAULT_DENIED_PATH_PATTERNS)
+            ],
+        )
+
+
+def load_collector_config(path: Optional[str | Path] = None) -> CollectorConfig:
+    cfg_path = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
+    if not cfg_path.is_file():
+        return CollectorConfig()
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        return CollectorConfig()
+    return CollectorConfig.from_dict(data)
+
+
+def save_collector_config(cfg: CollectorConfig, path: Optional[str | Path] = None) -> Path:
+    cfg_path = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        yaml.safe_dump(cfg.to_dict(), allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    return cfg_path
+
+
+def init_collector_config_from_scan(
+    path: Optional[str | Path] = None,
+    cli_tool: Optional[str] = None,
+    model: Optional[str] = None,
+) -> CollectorConfig:
+    """One-click auto-discovery: detect installed agents, workspaces, and MCPs into collector.yaml."""
+    snap = Scanner().discover()
+    installed_collectors = [
+        r.agent.collector_key
+        for r in snap.agents
+        if r.installed and r.agent.collector_key
+    ]
+    git_workspaces = [w.path for w in snap.workspaces if w.is_git][:20]
+    mcp_names = list(dict.fromkeys(m.name for m in snap.mcp_servers))
+
+    chosen_cli = cli_tool or DEFAULT_CLI_TOOL
+    chosen_model = model if model is not None else (DEFAULT_CLI_MODEL if chosen_cli == "omp" else "")
+
+    cfg = CollectorConfig(
+        cli_tool=chosen_cli,
+        model=chosen_model,
+        enabled_agents=list(dict.fromkeys(installed_collectors)),
+        workspaces=git_workspaces,
+        mcp_enabled=False,
+        mcp_servers=mcp_names,
+    )
+    save_collector_config(cfg, path)
+    return cfg

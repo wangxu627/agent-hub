@@ -2,7 +2,8 @@
 hub: "ws://127.0.0.1:8765/ws/agent"  # 局域网其他主机接入时，将 127.0.0.1 改为服务端局域网 IP（如 ws://192.168.1.100:8765/ws/agent）
 token: "agt_replace_with_your_bot_token"
 adapter: "cli"
-cli_tool: "claude"            # claude | codex | agy | omp | mcode | codebuddy | gemini
+cli_tool: "claude"            # claude | codex | agy | omp | mcode | codebuddy | zcode | gemini
+# cli_model: "dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017"  # 可选：为 omp/claude/codex 指定模型
 cwd: "."                      # Windows 示例: "C:/workspace/my-repo" 或 "."
 cursor_file: "data/cursor_claude.json"
 debounce: 1.5
@@ -12,6 +13,13 @@ persona:
   owner_display_name: "我 (群主)"
   role: "客户端与全栈工程师"
   reporting_style: "简洁、条理清晰、先给结论再列进展与风险"
+
+# 本地多源工作记忆收集器（推荐配合 `python -m daemon.collector --init / --daemon / --gui` 使用）
+collector:
+  enabled: true
+  data_dir: "~/.agenthub/collector"
+  lookback_days: 3
+  auto_run: false             # true=由 agent_daemon 内置周期采集；false=读取独立收集器/桌面端写入的 memory.db
 
 work_ledger:
   enabled: true

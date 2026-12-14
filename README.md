@@ -60,3 +60,32 @@ uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --toke
 - `--cwd /path/to/repo`：指定 CLI 工作目录。
 
 如需后台常驻保活，参考 `scripts/com.agenthub.daemon.plist.example`（已指向 `uv sync` 生成的 `.venv/bin/python`）。
+
+## 4. 本地多源工作记忆收集与问答引擎（Collector）
+
+> 详细架构设计与使用指南见：[docs/WORK_COLLECTOR_DESIGN_AND_GUIDE.md](docs/WORK_COLLECTOR_DESIGN_AND_GUIDE.md)
+
+自动发现本机已安装的 AI Agent（WorkBuddy / CodeBuddy / MiniMax Code / Antigravity / OMP / Claude Code / Codex / ZCode / GitHub Copilot CLI / OpenCode）、MCP 与 Git 仓库，增量采集历史工作、每日/每周汇报与项目状态卡（存入 `~/.agenthub/collector/memory.db`），支持本机直接汇报问答及融合入 AgentHub 数字替身。
+
+```bash
+# 扫描本机 AI 工具、MCP 与活跃 Git 仓库
+uv run python -m daemon.collector --scan
+
+# 一键发现并生成默认配置（~/.agenthub/collector/collector.yaml，默认 omp + DeepSeek V4.1 Flash）
+uv run python -m daemon.collector --init
+
+# 立即执行一次增量采集 + 日报/项目卡摘要（--collect-only 仅本地零 Token 采集）
+uv run python -m daemon.collector --once
+uv run python -m daemon.collector --collect-only
+
+# 后台定时守护采集 + 汇总
+uv run python -m daemon.collector --daemon
+
+# 随手记 & 本地自然语言提问（支持 owner / colleague 双视角隔离）
+uv run python -m daemon.collector --note "完成需求评审，周三发版" --project "订单重构"
+uv run python -m daemon.collector --ask "这两天我主要推进了哪些项目？" --scope owner
+uv run python -m daemon.collector --ask "这周有哪些对外进展？" --scope colleague
+
+# 启动轻量桌面控制台（Windows 也可直接双击 scripts\start_collector.cmd）
+uv run python -m daemon.collector --gui
+```
