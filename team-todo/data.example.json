@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "example-task-1",
+      "title": "示例：排查导出报表 CSV 乱码问题",
+      "description": "Windows Excel 打开导出的 CSV 中文显示乱码，建议确认是否缺少 UTF-8 BOM。",
+      "moduleTag": "导出模块",
+      "tags": ["导出模块", "csv"],
+      "priority": "high",
+      "images": [],
+      "status": "unclaimed",
+      "assignee": null,
+      "assigneeType": null,
+      "agentReady": true,
+      "targetAgent": "",
+      "acceptanceCriteria": [
+        "导出 CSV 开头包含 UTF-8 BOM",
+        "补充单元测试验证中文字符导出"
+      ],
+      "contextFiles": [],
+      "createdBy": "WX",
+      "createdByType": "human",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "claimedAt": null,
+      "completedAt": null,
+      "completedBy": null,
+      "completionNote": "",
+      "artifacts": [],
+      "comments": [],
+      "agentRun": {
+        "status": "idle",
+        "agentId": "",
+        "agentName": "",
+        "tool": "",
+        "model": "",
+        "sessionId": "",
+        "workspace": "",
+        "progressPct": null,
+        "progressMessage": "",
+        "heartbeatAt": null,
+        "leaseSeconds": null,
+        "leaseExpiresAt": null,
+        "lastError": ""
+      }
+    }
+  ],
+  "logs": []
+}

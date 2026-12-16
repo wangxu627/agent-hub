@@ -13,11 +13,13 @@ import socket
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 from .db import Database
+from .team_todo import register_team_todo_routes
 
 MENTION_RE = re.compile(r"@([^\s@，。！？,.:;!?()（）]+)")
 AVATAR_KEY_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
@@ -348,7 +350,11 @@ class ChatHub:
 SESSION_COOKIE_NAME = "agenthub_session"
 
 
-def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = None) -> web.Application:
+def create_app(
+    db_path: str = "data/agent_hub.db",
+    auth_mode: Optional[str] = None,
+    todo_data_path: Optional[str] = None,
+) -> web.Application:
     db = Database(db_path=db_path)
     hub = ChatHub(db=db)
     resolved_auth_mode = (auth_mode or os.environ.get("AGENTHUB_AUTH_MODE", "password")).strip().lower()
@@ -1121,6 +1127,20 @@ def create_app(db_path: str = "data/agent_hub.db", auth_mode: Optional[str] = No
     app.router.add_get("/api/audit-logs", list_audit_logs_handler)
     app.router.add_get("/ws/user", ws_user_handler)
     app.router.add_get("/ws/agent", ws_agent_handler)
+
+    project_root = Path(__file__).resolve().parent.parent
+    resolved_todo_data = (
+        Path(todo_data_path)
+        if todo_data_path
+        else Path(os.path.abspath(db_path)).parent / "team_todo.json"
+    )
+    register_team_todo_routes(
+        app,
+        todo_dir=project_root / "team-todo",
+        data_file=resolved_todo_data,
+        base_prefix="/todo",
+        hub=hub,
+    )
     return app
 
 

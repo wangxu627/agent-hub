@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 .DS_Store
 data/
+team-todo/data.json
+team-todo/data.backup.json
+team-todo/data.json.tmp
 .venv/
 *.log
 web/node_modules/

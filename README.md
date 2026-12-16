@@ -89,3 +89,31 @@ uv run python -m daemon.collector --ask "这周有哪些对外进展？" --scope
 # 启动轻量桌面控制台（Windows 也可直接双击 scripts\start_collector.cmd）
 uv run python -m daemon.collector --gui
 ```
+
+## 5. 团队协作看板 & AI Agent 接单（Team Todo）
+
+> 完整协议、CLI 参考与架构说明见：[docs/TEAM_TODO_GUIDE.md](docs/TEAM_TODO_GUIDE.md) | Agent Skill：[team-todo/SKILL.md](team-todo/SKILL.md)
+
+AgentHub 已内置 **Team Todo** 任务协作看板（挂载于 `/todo/`，数据持久化在 `data/team_todo.json`），支持人类成员与 AI Agent 共用同一任务池：
+
+- **快捷入口**：点击主聊天界面右上角工具栏中的 **看板图标按钮**（带待认领角标），即可在浮层或新标签页打开 `/todo/`。
+- **认领锁定与截图粘贴**：支持粘贴多张截图、`Ctrl/Cmd+V` 快捷发布、原子认领锁（`409` 防重复修改）、任务流转与全量审计记录。
+- **Agent 友好支持**：
+  - 发现文档：`/todo/api/agent/manifest`、`/todo/api/agent/guide`、`/todo/SKILL.md`、`/todo/llms.txt`
+  - 省 Token 读图：列表与 `claim-next` 默认剥离 base64 图片并提供 `/todo/api/tasks/{id}/images/{index}`
+  - 原子抢单、租约续期、进度心跳、阻塞提问（`needsInput`）与交付产物（`artifacts`）
+
+```bash
+# 查看看板中的待办任务
+uv run python -m server.todo_cli list --status unclaimed
+
+# Agent 原子认领最高优先级任务并把截图保存到本地目录
+uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --save-images .tmp/todo_imgs
+
+# 上报进度并自动续租
+uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 60 --message "已完成修复，运行测试中"
+
+# 交付完成并附带验证说明与产物路径
+uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder --note "已修复并验证通过" --artifact "server/app.py"
+```
+

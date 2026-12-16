@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WX & Amoe 双人协作 Todo 看板</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="/" id="btn-back-hub" class="btn btn-secondary btn-sm hidden" title="返回 AgentHub 群聊">← 返回 AgentHub</a>
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">⇄</div>
+          <div>
+            <h1>WX &amp; Amoe 协作 Todo 看板</h1>
+            <p class="brand-subtitle">认领锁定防重叠 · 全程可追溯修改记录</p>
+          </div>
+        </div>
+        <div id="sync-badge" class="sync-badge sync-local" title="同步状态">
+          <span class="sync-dot"></span>
+          <span id="sync-text">检测连接中...</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="operator-switch" role="group" aria-label="当前操作人">
+          <span class="operator-label">当前操作人：</span>
+          <button type="button" class="op-btn op-wx active" data-operator="WX">
+            <span class="avatar-dot wx-dot">W</span> WX
+          </button>
+          <button type="button" class="op-btn op-amoe" data-operator="Amoe">
+            <span class="avatar-dot amoe-dot">A</span> Amoe
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="stats-pills" id="global-stats">
+          <span class="stat-pill">总计 <strong id="stat-total">0</strong></span>
+          <span class="stat-pill stat-unclaimed">待认领 <strong id="stat-unclaimed">0</strong></span>
+          <span class="stat-pill stat-claimed">进行中 <strong id="stat-claimed">0</strong></span>
+          <span class="stat-pill stat-done">已完成 <strong id="stat-done">0</strong></span>
+        </div>
+
+        <button type="button" id="btn-agent-guide" class="btn btn-agent" title="查看 Agent 自动接单 API / CLI 指南">
+          🤖 Agent 接入
+        </button>
+
+        <button type="button" id="btn-open-log" class="btn btn-log">
+          📜 总修改记录 <span id="log-count-badge" class="count-badge">0</span>
+        </button>
+
+        <div class="dropdown-wrap">
+          <button type="button" id="btn-data-menu" class="btn btn-secondary">数据 ▾</button>
+          <div id="data-menu" class="dropdown-menu hidden">
+            <button type="button" id="btn-export-md">导出 Markdown 变更报告</button>
+            <button type="button" id="btn-export-json">导出 JSON 完整备份</button>
+            <button type="button" id="btn-import-json">导入 JSON 备份</button>
+            <input type="file" id="import-file-input" accept=".json,application/json" hidden />
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Live Recent Activity Ticker -->
+    <div class="activity-ticker" id="activity-ticker">
+      <span class="ticker-label">最新动态</span>
+      <div class="ticker-content" id="ticker-content">暂无修改记录，添加或认领任务后将自动记录在此。</div>
+      <button type="button" id="btn-ticker-more" class="ticker-more">查看全部记录 →</button>
+    </div>
+
+    <!-- 3-Column Board -->
+    <main class="board-grid">
+      <!-- Left Column: WX -->
+      <section class="board-col col-wx" aria-label="WX 的 Todo List">
+        <div class="col-header">
+          <div class="col-title-row">
+            <div class="col-title">
+              <span class="avatar-badge wx-badge">WX</span>
+              <div>
+                <h2>WX 的 Todo List</h2>
+                <p class="col-sub">认领后在此推进并标注完成</p>
+              </div>
+            </div>
+            <div class="col-counts">
+              <span class="mini-pill" id="wx-active-count">0 进行中</span>
+              <span class="mini-pill done" id="wx-done-count">0 完成</span>
+            </div>
+          </div>
+          <div class="filter-tabs" data-col="WX">
+            <button type="button" class="tab-btn active" data-filter="active">进行中</button>
+            <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+            <button type="button" class="tab-btn" data-filter="all">全部</button>
+          </div>
+        </div>
+        <div class="col-body" id="list-wx"></div>
+      </section>
+
+      <!-- Center Column: Master Todo Pool -->
+      <section class="board-col col-center" aria-label="总的 Todo List">
+        <div class="col-header">
+          <div class="col-title-row">
+            <div class="col-title">
+              <span class="avatar-badge center-badge">总</span>
+              <div>
+                <h2>总 Todo List（项目池）</h2>
+                <p class="col-sub">在此添加任务并认领，已认领任务自动锁定</p>
+              </div>
+            </div>
+            <div class="col-counts">
+              <span class="mini-pill warn" id="center-unclaimed-count">0 待认领</span>
+            </div>
+          </div>
+
+          <!-- Chat-like Quick Composer -->
+          <form id="add-task-form" class="chat-composer">
+            <textarea
+              id="input-content"
+              class="composer-textarea"
+              rows="2"
+              placeholder="像聊天一样输入需求、粘贴文字或 Ctrl+V 贴图...（Enter 添加，Shift+Enter 换行）"
+            ></textarea>
+            <div id="composer-images" class="composer-images hidden"></div>
+            <div class="composer-footer">
+              <button type="button" id="btn-paste-clipboard" class="btn-attach" title="从系统剪贴板粘贴图片">📋 粘贴</button>
+              <button type="button" id="btn-pick-image" class="btn-attach" title="选择本地图片">🖼 选图</button>
+              <input type="file" id="image-file-input" accept="image/*" multiple hidden />
+              <input
+                type="text"
+                id="input-note"
+                class="composer-note-input"
+                placeholder="备注（可选，如：登录页样式 / 优先看下）"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn-primary btn-send">添加 ↵</button>
+            </div>
+            <div class="composer-agent-bar">
+              <select id="input-priority" class="composer-select" title="任务优先级">
+                <option value="medium">中优先级</option>
+                <option value="high">🔥 高优先级</option>
+                <option value="low">低优先级</option>
+              </select>
+              <label class="composer-check" title="勾选后，AI Agent 可通过 API/CLI 自动认领此任务">
+                <input type="checkbox" id="input-agent-ready" checked />
+                <span>🤖 允许 Agent 接单</span>
+              </label>
+              <input
+                type="text"
+                id="input-target-agent"
+                class="composer-agent-input"
+                placeholder="指定 Agent（可选，如 claude）"
+                autocomplete="off"
+              />
+            </div>
+            <div id="overlap-warning" class="overlap-warning hidden"></div>
+          </form>
+
+          <!-- Search & Filters -->
+          <div class="center-controls">
+            <input
+              type="search"
+              id="center-search"
+              class="search-input"
+              placeholder="搜索任务内容、备注或认领人..."
+            />
+            <div class="filter-tabs" data-col="CENTER">
+              <button type="button" class="tab-btn active" data-filter="all">全部</button>
+              <button type="button" class="tab-btn" data-filter="unclaimed">待认领</button>
+              <button type="button" class="tab-btn" data-filter="claimed">已认领</button>
+              <button type="button" class="tab-btn" data-filter="agent">🤖 Agent</button>
+              <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+            </div>
+          </div>
+        </div>
+        <div class="col-body" id="list-center"></div>
+      </section>
+
+      <!-- Right Column: Amoe -->
+      <section class="board-col col-amoe" aria-label="Amoe 的 Todo List">
+        <div class="col-header">
+          <div class="col-title-row">
+            <div class="col-title">
+              <span class="avatar-badge amoe-badge">Am</span>
+              <div>
+                <h2>Amoe 的 Todo List</h2>
+                <p class="col-sub">认领后在此推进并标注完成</p>
+              </div>
+            </div>
+            <div class="col-counts">
+              <span class="mini-pill" id="amoe-active-count">0 进行中</span>
+              <span class="mini-pill done" id="amoe-done-count">0 完成</span>
+            </div>
+          </div>
+          <div class="filter-tabs" data-col="Amoe">
+            <button type="button" class="tab-btn active" data-filter="active">进行中</button>
+            <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+            <button type="button" class="tab-btn" data-filter="all">全部</button>
+          </div>
+        </div>
+        <div class="col-body" id="list-amoe"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Drawer: Global Modification Log -->
+  <div id="log-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="log-drawer" class="drawer hidden" aria-label="总修改记录">
+    <div class="drawer-header">
+      <div>
+        <h2>📜 总修改记录</h2>
+        <p class="drawer-sub">完整记录添加、认领、编辑、转交、退回与完成操作</p>
+      </div>
+      <button type="button" id="btn-close-log" class="icon-btn" title="关闭">✕</button>
+    </div>
+
+    <div class="drawer-filters">
+      <input
+        type="search"
+        id="log-search"
+        class="search-input"
+        placeholder="搜索任务名、修改说明或模块..."
+      />
+      <div class="drawer-filter-row">
+        <select id="log-filter-actor" class="select-sm">
+          <option value="all">全部人员 / Agent</option>
+          <option value="WX">仅看 WX</option>
+          <option value="Amoe">仅看 Amoe</option>
+          <option value="__agent__">仅看 AI Agent</option>
+        </select>
+        <select id="log-filter-action" class="select-sm">
+          <option value="all">全部操作类型</option>
+          <option value="add">新建任务</option>
+          <option value="claim">认领任务</option>
+          <option value="progress">执行进度</option>
+          <option value="comment">补充评论</option>
+          <option value="edit">修改内容/备注</option>
+          <option value="complete">标注完成</option>
+          <option value="transfer">转交任务</option>
+          <option value="release">退回总表</option>
+          <option value="reopen">重新打开</option>
+          <option value="delete">删除任务</option>
+        </select>
+        <button type="button" id="btn-drawer-export-md" class="btn btn-secondary btn-sm">导出 MD</button>
+      </div>
+    </div>
+
+    <div class="drawer-body" id="log-timeline"></div>
+  </aside>
+
+  <!-- Modal: Complete / Edit / Task History -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h3 id="modal-title">操作</h3>
+        <button type="button" id="btn-modal-close" class="icon-btn">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Zoomable Image Lightbox -->
+  <div id="lightbox-backdrop" class="lightbox-backdrop hidden" role="dialog" aria-modal="true" aria-label="图片预览">
+    <div class="lightbox-toolbar">
+      <div class="lightbox-info">
+        <span id="lightbox-counter">1 / 1</span>
+        <span class="lightbox-hint">滚轮缩放 · 拖拽移动 · 双击切换原图</span>
+      </div>
+      <div class="lightbox-controls">
+        <button type="button" id="lb-prev" class="lb-btn hidden" title="上一张 (←)">‹</button>
+        <button type="button" id="lb-next" class="lb-btn hidden" title="下一张 (→)">›</button>
+        <button type="button" id="lb-zoom-out" class="lb-btn" title="缩小">－</button>
+        <span id="lb-zoom-label" class="lb-zoom-label">100%</span>
+        <button type="button" id="lb-zoom-in" class="lb-btn" title="放大">＋</button>
+        <button type="button" id="lb-fit" class="lb-btn lb-btn-text" title="适应屏幕">适应</button>
+        <button type="button" id="lb-actual" class="lb-btn lb-btn-text" title="原始尺寸 100%">1:1</button>
+        <button type="button" id="lb-close" class="lb-btn lb-close" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <img id="lightbox-img" class="lightbox-stage-img" src="" alt="预览图片" draggable="false" />
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -73,6 +73,8 @@ export function App() {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [roomModalOpen, setRoomModalOpen] = useState(false);
+  const [todoOpen, setTodoOpen] = useState(() => window.location.hash === "#todo");
+  const [todoUnclaimedCount, setTodoUnclaimedCount] = useState(0);
   const [externalMention, setExternalMention] = useState<{ name: string; seq: number } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -130,6 +132,19 @@ export function App() {
       // Ignore
     }
   }, [currentSenderId]);
+
+  const loadTodoSummary = useCallback(async () => {
+    try {
+      const resp = await fetch("/todo/api/health", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { counts?: { unclaimed?: number } };
+      if (typeof data?.counts?.unclaimed === "number") {
+        setTodoUnclaimedCount(data.counts.unclaimed);
+      }
+    } catch {
+      // Ignore when standalone Vite or offline
+    }
+  }, []);
 
   const selectRoom = useCallback(
     (roomId: string) => {
@@ -323,11 +338,28 @@ export function App() {
 
   useEffect(() => {
     void bootstrap();
+    void loadTodoSummary();
+    const todoTimer = window.setInterval(() => void loadTodoSummary(), 30000);
     return () => {
+      window.clearInterval(todoTimer);
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
     };
-  }, [bootstrap]);
+  }, [bootstrap, loadTodoSummary]);
+
+  useEffect(() => {
+    if (!todoOpen) {
+      void loadTodoSummary();
+      return;
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setTodoOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [todoOpen, loadTodoSummary]);
 
   const currentRoom = useMemo(
     () => rooms.find((r) => r.id === currentRoomId),
@@ -541,6 +573,8 @@ export function App() {
         onOpenInviteMembers={() => setInviteOpen(true)}
         onSendMessage={handleSendMessage}
         onCreateTaskFromMessage={(msg) => void handleCreateTaskFromMessage(msg)}
+        onOpenTodoBoard={() => setTodoOpen(true)}
+        todoUnclaimedCount={todoUnclaimedCount}
         externalInsertMention={externalMention}
       />
 
@@ -632,6 +666,48 @@ export function App() {
         onClose={() => setRoomModalOpen(false)}
         onCreated={selectRoom}
       />
+
+      {todoOpen && (
+        <div className="todo-overlay" role="dialog" aria-modal="true" aria-label="Team Todo 协作看板">
+          <div className="todo-overlay-bar">
+            <div className="todo-overlay-left">
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => setTodoOpen(false)}
+              >
+                ← 返回群聊
+              </button>
+              <span className="todo-overlay-title">Team Todo · 团队与 Agent 任务看板</span>
+            </div>
+            <div className="todo-overlay-actions">
+              <a
+                className="pill-btn"
+                href="/todo/"
+                target="_blank"
+                rel="noreferrer"
+                style={{ textDecoration: "none" }}
+              >
+                新标签页打开 ↗
+              </a>
+              <button
+                type="button"
+                className="avatar-popup-close"
+                onClick={() => setTodoOpen(false)}
+                title="关闭看板 (Esc)"
+                aria-label="关闭看板"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <iframe
+            src="/todo/"
+            className="todo-iframe"
+            title="Team Todo 协作看板"
+          />
+        </div>
+      )}
     </>
   );
 }

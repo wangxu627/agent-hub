@@ -25,6 +25,8 @@ interface ChatPaneProps {
   onOpenInviteMembers: () => void;
   onSendMessage: (content: string) => Promise<boolean>;
   onCreateTaskFromMessage: (msg: ChatMessage) => void;
+  onOpenTodoBoard: () => void;
+  todoUnclaimedCount?: number;
   externalInsertMention?: { name: string; seq: number } | null;
 }
 
@@ -41,6 +43,8 @@ export function ChatPane({
   onOpenInviteMembers,
   onSendMessage,
   onCreateTaskFromMessage,
+  onOpenTodoBoard,
+  todoUnclaimedCount = 0,
   externalInsertMention,
 }: ChatPaneProps) {
   const [inputVal, setInputVal] = useState("");
@@ -161,6 +165,36 @@ export function ChatPane({
           </p>
         </div>
         <div className="header-actions">
+          <button
+            type="button"
+            id="teamTodoBtn"
+            className="icon-tool-btn"
+            onClick={onOpenTodoBoard}
+            title="进入 Team Todo 协作看板"
+            aria-label="进入 Team Todo 协作看板"
+          >
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="3" y="3" width="18" height="18" rx="3" />
+              <path d="M8 7v10" />
+              <path d="M12 7v6" />
+              <path d="M16 7v8" />
+            </svg>
+            {todoUnclaimedCount > 0 && (
+              <span className="icon-tool-badge" title={`${todoUnclaimedCount} 条待认领任务`}>
+                {todoUnclaimedCount > 99 ? "99+" : todoUnclaimedCount}
+              </span>
+            )}
+          </button>
           <span
             id="inviteCodeBadge"
             className="invite-pill"
