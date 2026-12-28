@@ -90,10 +90,13 @@
               <span class="mini-pill done" id="wx-done-count">0 完成</span>
             </div>
           </div>
-          <div class="filter-tabs" data-col="WX">
-            <button type="button" class="tab-btn active" data-filter="active">进行中</button>
-            <button type="button" class="tab-btn" data-filter="completed">已完成</button>
-            <button type="button" class="tab-btn" data-filter="all">全部</button>
+          <div class="col-filter-row">
+            <div class="filter-tabs" data-col="WX">
+              <button type="button" class="tab-btn active" data-filter="active">进行中</button>
+              <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+              <button type="button" class="tab-btn" data-filter="all">全部</button>
+            </div>
+            <button type="button" class="col-collapse-btn" data-collapse-col="WX" title="折叠或展开本列全部卡片">▾ 全部折叠</button>
           </div>
         </div>
         <div class="col-body" id="list-wx"></div>
@@ -117,17 +120,31 @@
 
           <!-- Chat-like Quick Composer -->
           <form id="add-task-form" class="chat-composer">
+            <div class="composer-head">
+              <span class="composer-head-title">✍️ 新建任务</span>
+              <button
+                type="button"
+                id="composer-toggle"
+                class="composer-toggle"
+                aria-expanded="true"
+                title="收起新建任务区域，给下方列表腾出空间"
+              >收起 ▴</button>
+            </div>
+            <div class="composer-drop-hint" aria-hidden="true">📎 松开鼠标即可添加图片或文件附件</div>
             <textarea
               id="input-content"
               class="composer-textarea"
               rows="2"
-              placeholder="像聊天一样输入需求、粘贴文字或 Ctrl+V 贴图...（Enter 添加，Shift+Enter 换行）"
+              placeholder="像聊天一样输入需求、Ctrl+V 贴图，或拖放图片/任意文件至此...（Enter 添加，Shift+Enter 换行）"
             ></textarea>
             <div id="composer-images" class="composer-images hidden"></div>
+            <div id="composer-attachments" class="composer-attachments hidden"></div>
             <div class="composer-footer">
               <button type="button" id="btn-paste-clipboard" class="btn-attach" title="从系统剪贴板粘贴图片">📋 粘贴</button>
               <button type="button" id="btn-pick-image" class="btn-attach" title="选择本地图片">🖼 选图</button>
               <input type="file" id="image-file-input" accept="image/*" multiple hidden />
+              <button type="button" id="btn-pick-file" class="btn-attach" title="上传任意格式文件附件（支持拖放）">📎 附件</button>
+              <input type="file" id="attachment-file-input" multiple hidden />
               <input
                 type="text"
                 id="input-note"
@@ -138,6 +155,10 @@
               <button type="submit" class="btn btn-primary btn-send">添加 ↵</button>
             </div>
             <div class="composer-agent-bar">
+              <select id="input-type" class="composer-select" title="任务类型">
+                <option value="task">普通任务</option>
+                <option value="bug">🐞 Bug</option>
+              </select>
               <select id="input-priority" class="composer-select" title="任务优先级">
                 <option value="medium">中优先级</option>
                 <option value="high">🔥 高优先级</option>
@@ -166,12 +187,20 @@
               class="search-input"
               placeholder="搜索任务内容、备注或认领人..."
             />
-            <div class="filter-tabs" data-col="CENTER">
-              <button type="button" class="tab-btn active" data-filter="all">全部</button>
-              <button type="button" class="tab-btn" data-filter="unclaimed">待认领</button>
-              <button type="button" class="tab-btn" data-filter="claimed">已认领</button>
-              <button type="button" class="tab-btn" data-filter="agent">🤖 Agent</button>
-              <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+            <div class="col-filter-row">
+              <div class="filter-tabs" data-col="CENTER">
+                <button type="button" class="tab-btn active" data-filter="all">全部</button>
+                <button type="button" class="tab-btn" data-filter="unclaimed">待认领</button>
+                <button type="button" class="tab-btn" data-filter="claimed">已认领</button>
+                <button type="button" class="tab-btn" data-filter="agent">🤖 Agent</button>
+                <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+              </div>
+              <button type="button" class="col-collapse-btn" data-collapse-col="CENTER" title="折叠或展开本列全部卡片">▾ 全部折叠</button>
+            </div>
+            <div class="filter-tabs" data-col="CENTER_TYPE">
+              <button type="button" class="tab-btn active" data-filter="all">全部类型</button>
+              <button type="button" class="tab-btn" data-filter="task">普通任务</button>
+              <button type="button" class="tab-btn" data-filter="bug">🐞 Bug</button>
             </div>
           </div>
         </div>
@@ -194,10 +223,13 @@
               <span class="mini-pill done" id="amoe-done-count">0 完成</span>
             </div>
           </div>
-          <div class="filter-tabs" data-col="Amoe">
-            <button type="button" class="tab-btn active" data-filter="active">进行中</button>
-            <button type="button" class="tab-btn" data-filter="completed">已完成</button>
-            <button type="button" class="tab-btn" data-filter="all">全部</button>
+          <div class="col-filter-row">
+            <div class="filter-tabs" data-col="Amoe">
+              <button type="button" class="tab-btn active" data-filter="active">进行中</button>
+              <button type="button" class="tab-btn" data-filter="completed">已完成</button>
+              <button type="button" class="tab-btn" data-filter="all">全部</button>
+            </div>
+            <button type="button" class="col-collapse-btn" data-collapse-col="Amoe" title="折叠或展开本列全部卡片">▾ 全部折叠</button>
           </div>
         </div>
         <div class="col-body" id="list-amoe"></div>

@@ -361,7 +361,7 @@ def create_app(
     if resolved_auth_mode not in ("dev", "password"):
         resolved_auth_mode = "password"
 
-    app = web.Application()
+    app = web.Application(client_max_size=25 * 1024 * 1024)
     app["db"] = db
     app["hub"] = hub
     app["auth_mode"] = resolved_auth_mode
@@ -1096,6 +1096,10 @@ def create_app(
         return ws
 
     app.router.add_get("/", index)
+    app.router.add_get("/board", index)
+    app.router.add_get("/board/", index)
+    app.router.add_get("/team-todo", index)
+    app.router.add_get("/team-todo/", index)
     assets_dir = os.path.join(web_dist_dir, "assets")
     if os.path.isdir(assets_dir):
         app.router.add_static("/assets", assets_dir)

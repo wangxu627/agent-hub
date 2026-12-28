@@ -96,19 +96,23 @@ uv run python -m daemon.collector --gui
 
 AgentHub 已内置 **Team Todo** 任务协作看板（挂载于 `/todo/`，数据持久化在 `data/team_todo.json`），支持人类成员与 AI Agent 共用同一任务池：
 
-- **快捷入口**：点击主聊天界面右上角工具栏中的 **看板图标按钮**（带待认领角标），即可在浮层或新标签页打开 `/todo/`。
-- **认领锁定与截图粘贴**：支持粘贴多张截图、`Ctrl/Cmd+V` 快捷发布、原子认领锁（`409` 防重复修改）、任务流转与全量审计记录。
+- **快捷入口与 URL 路由**：点击主聊天界面右上角工具栏中的 **看板图标按钮**（带待认领角标），即可切换至 `/board`（支持 `/team-todo`、`/#todo` 刷新保持与前进后退）打开内嵌看板；也可直接访问独立的 `/todo/` 页面。
+- **认领锁定、截图粘贴与文件附件拖放**：支持粘贴多张截图、上传任意格式文件附件（支持文本/Markdown/HTML 在线预览及全格式下载）、**图片与文件拖放上传**、`Ctrl/Cmd+V` 快捷发布、原子认领锁（`409` 防重复修改）、任务流转与全量审计记录。
+- **任务类型区分**：任务带 `type` 字段（`task` 普通任务 / `bug` 缺陷），发布框与编辑弹窗可切换，中栏支持按类型筛选，卡片展示 `🐞 Bug` 徽标；API 支持 `GET /todo/api/tasks?type=bug`，CLI 支持 `todo_cli add --type bug`、`todo_cli list --type bug`。
 - **Agent 友好支持**：
   - 发现文档：`/todo/api/agent/manifest`、`/todo/api/agent/guide`、`/todo/SKILL.md`、`/todo/llms.txt`
-  - 省 Token 读图：列表与 `claim-next` 默认剥离 base64 图片并提供 `/todo/api/tasks/{id}/images/{index}`
+  - 省 Token 读图与读文件：列表与 `claim-next` 默认剥离 base64 图片和大附件正文，支持按需通过 `/todo/api/tasks/{id}/images/{index}`、`/todo/api/tasks/{id}/attachments`、`?include_attachments=1`、`?as=json` 或 `todo_cli read-attachment` 读取截图与任意附件
   - 原子抢单、租约续期、进度心跳、阻塞提问（`needsInput`）与交付产物（`artifacts`）
 
 ```bash
 # 查看看板中的待办任务
 uv run python -m server.todo_cli list --status unclaimed
 
-# Agent 原子认领最高优先级任务并把截图保存到本地目录
-uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --save-images .tmp/todo_imgs
+# Agent 原子认领最高优先级任务并内联/导出截图与文件附件
+uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --include-attachments --save-images .tmp/todo_imgs --save-attachments .tmp/todo_files
+
+# 单独读取某条任务的文件附件内容（或保存二进制文件）
+uv run python -m server.todo_cli read-attachment <TASK_ID>
 
 # 上报进度并自动续租
 uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 60 --message "已完成修复，运行测试中"

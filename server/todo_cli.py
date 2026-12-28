@@ -3,7 +3,8 @@
 Usage examples:
     uv run python -m server.todo_cli guide
     uv run python -m server.todo_cli list --status unclaimed
-    uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --save-images .tmp/todo_imgs
+    uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --include-attachments --save-images .tmp/todo_imgs --save-attachments .tmp/todo_files
+    uv run python -m server.todo_cli read-attachment <TASK_ID>
     uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 50 --msg "Running unit tests"
     uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder --note "Fixed bug" --artifact server/foo.py --verification "pytest -q passed"
 """
@@ -125,16 +126,48 @@ def _save_task_images(
     return saved
 
 
+def _save_task_attachments(
+    base_url: str,
+    task: Dict[str, Any],
+    dest_dir: str,
+    *,
+    token: str = "",
+) -> List[str]:
+    atts = task.get("attachments") or []
+    if not atts:
+        return []
+    out_dir = Path(dest_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: List[str] = []
+    task_id = str(task.get("id") or "task")
+    for idx, att in enumerate(atts):
+        att_url = att.get("downloadUrl") or att.get("url")
+        if not att_url:
+            continue
+        raw, _ = _download_bytes(base_url, str(att_url), token=token)
+        raw_name = str(att.get("name") or f"attachment_{idx}").replace("\\", "/").split("/")[-1]
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name).strip(" .") or f"attachment_{idx}"
+        target = out_dir / f"{task_id}_{idx}_{safe_name}"
+        target.write_bytes(raw)
+        saved.append(str(target))
+    return saved
+
+
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _print_task_summary(task: Dict[str, Any], saved_images: Optional[List[str]] = None) -> None:
+def _print_task_summary(
+    task: Dict[str, Any],
+    saved_images: Optional[List[str]] = None,
+    saved_attachments: Optional[List[str]] = None,
+) -> None:
     prio_map = {"high": "HIGH", "medium": "MED", "low": "LOW"}
     prio = prio_map.get(str(task.get("priority", "medium")), "MED")
     status = task.get("status", "unclaimed")
     assignee = task.get("assignee") or "-"
-    print(f"[{prio}] {task.get('id')} ({status} | assignee={assignee})")
+    type_label = "BUG" if task.get("type") == "bug" else "TASK"
+    print(f"[{type_label}][{prio}] {task.get('id')} ({status} | assignee={assignee})")
     print(f"  Title: {task.get('title')}")
     if task.get("moduleTag"):
         print(f"  Module/Tag: {task.get('moduleTag')}")
@@ -157,6 +190,30 @@ def _print_task_summary(task: Dict[str, Any], saved_images: Optional[List[str]] 
     if saved_images:
         print("  Saved Images:")
         for p in saved_images:
+            print(f"    - {p}")
+    if task.get("attachments"):
+        atts = task["attachments"]
+        print(f"  Attachments ({len(atts)}):")
+        has_inlined = False
+        for idx, a in enumerate(atts):
+            print(f"    - [{idx}] {a.get('name')} ({a.get('size', 0)} bytes, {a.get('mimeType', 'application/octet-stream')}) -> {a.get('url')}")
+            if isinstance(a.get("content"), str):
+                has_inlined = True
+                body = a["content"]
+                if len(body) > 4000:
+                    body = body[:4000] + "\n... [truncated; run `read-attachment` for full content]"
+                print("      --- BEGIN FILE CONTENT ---")
+                for line in body.splitlines():
+                    print(f"      {line}")
+                print("      --- END FILE CONTENT ---")
+            elif a.get("contentOmittedReason"):
+                print(f"      (content omitted: {a['contentOmittedReason']})")
+        if not saved_attachments and not has_inlined:
+            tid = task.get("id") or "<TASK_ID>"
+            print(f"    Tip: use `read-attachment {tid}`, `--include-attachments`, or `--save-attachments <dir>` to read file contents.")
+    if saved_attachments:
+        print("  Saved Attachments:")
+        for p in saved_attachments:
             print(f"    - {p}")
     run = task.get("agentRun") or {}
     if run.get("status") and run.get("status") != "idle":
@@ -202,15 +259,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--status", choices=["unclaimed", "claimed", "completed"])
     p_list.add_argument("--assignee")
     p_list.add_argument("--tag")
+    p_list.add_argument("--type", choices=["task", "bug"], help="Filter by task type")
     p_list.add_argument("--agent", help="Filter by targetAgent compatibility")
     p_list.add_argument("--agent-ready", dest="agent_ready", choices=["true", "false"])
     p_list.add_argument("--q", help="Keyword search")
     p_list.add_argument("--include-images", action="store_true")
+    p_list.add_argument("--include-attachments", action="store_true", help="Inline text attachment contents")
 
     p_next = sub.add_parser("next", help="Preview the highest-priority claimable task")
     p_next.add_argument("--agent", help="Agent name to match targetAgent")
     p_next.add_argument("--tag")
     p_next.add_argument("--include-images", action="store_true")
+    p_next.add_argument("--include-attachments", action="store_true", help="Inline text attachment contents")
 
     p_cnext = sub.add_parser("claim-next", help="Atomically claim the next available task")
     p_cnext.add_argument("--agent", default=DEFAULT_AGENT)
@@ -219,12 +279,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnext.add_argument("--model", default="")
     p_cnext.add_argument("--workspace", default=os.getcwd())
     p_cnext.add_argument("--lease", type=int, default=1800, help="Lease seconds (default 1800)")
+    p_cnext.add_argument("--include-attachments", action="store_true", help="Inline text attachment contents")
     p_cnext.add_argument("--save-images", default="", help="Directory to download attached screenshots")
+    p_cnext.add_argument("--save-attachments", default="", help="Directory to download attached files")
 
     p_show = sub.add_parser("show", help="Show full details of a task")
     p_show.add_argument("task_id")
     p_show.add_argument("--include-images", action="store_true")
+    p_show.add_argument("--include-attachments", action="store_true", help="Inline text attachment contents")
     p_show.add_argument("--save-images", default="", help="Directory to save attached screenshots")
+    p_show.add_argument("--save-attachments", default="", help="Directory to save attached files")
+
+    p_read_att = sub.add_parser("read-attachment", help="Read text attachment content or save task attachment(s) to disk")
+    p_read_att.add_argument("task_id")
+    p_read_att.add_argument("att_ref", nargs="?", default="", help="Attachment ID, index (0..N), or filename; omit to read all")
+    p_read_att.add_argument("--out", default="", help="Optional output file or directory path")
+    p_read_att.add_argument("--raw", action="store_true", help="Print attachment text without header banners")
 
     p_claim = sub.add_parser("claim", help="Claim a specific task")
     p_claim.add_argument("task_id")
@@ -233,7 +303,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--model", default="")
     p_claim.add_argument("--workspace", default=os.getcwd())
     p_claim.add_argument("--lease", type=int, default=1800)
+    p_claim.add_argument("--include-attachments", action="store_true", help="Inline text attachment contents")
     p_claim.add_argument("--save-images", default="")
+    p_claim.add_argument("--save-attachments", default="")
 
     p_prog = sub.add_parser("progress", help="Report execution progress and renew lease")
     p_prog.add_argument("task_id")
@@ -268,9 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--desc", default="")
     p_add.add_argument("--tag", default="")
     p_add.add_argument("--priority", default="medium", choices=["high", "medium", "low"])
+    p_add.add_argument("--type", default="task", choices=["task", "bug"], help="Task type: normal task or bug")
     p_add.add_argument("--target-agent", default="")
     p_add.add_argument("--acceptance", action="append", default=[])
     p_add.add_argument("--context-file", action="append", default=[])
+    p_add.add_argument("--attach", action="append", default=[], help="Local file path to upload as attachment")
     p_add.add_argument("--no-agent-ready", action="store_true")
     p_add.add_argument("--actor", default=DEFAULT_AGENT or "WX")
 
@@ -304,6 +378,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             qs["assignee"] = args.assignee
         if args.tag:
             qs["tag"] = args.tag
+        if args.type:
+            qs["type"] = args.type
         if args.agent:
             qs["targetAgent"] = args.agent
         if args.agent_ready:
@@ -312,6 +388,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             qs["q"] = args.q
         if args.include_images:
             qs["include_images"] = "1"
+        if args.include_attachments:
+            qs["include_attachments"] = "1"
         suffix = f"?{urllib.parse.urlencode(qs)}" if qs else ""
         code, data, _ = _request(base_url, f"/api/tasks{suffix}", token=token)
         if code >= 400 or args.as_json:
@@ -331,6 +409,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             qs["tag"] = args.tag
         if args.include_images:
             qs["include_images"] = "1"
+        if args.include_attachments:
+            qs["include_attachments"] = "1"
         suffix = f"?{urllib.parse.urlencode(qs)}" if qs else ""
         code, data, _ = _request(base_url, f"/api/agent/next{suffix}", token=token)
         if code >= 400 or args.as_json:
@@ -354,15 +434,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         if args.tag:
             payload["tag"] = args.tag
+        if args.include_attachments:
+            payload["includeAttachments"] = True
         code, data, _ = _request(base_url, "/api/agent/claim-next", method="POST", payload=payload, token=token)
         if code >= 400:
             _print_json(data)
             return 1
         task = data.get("task")
         saved: List[str] = []
+        saved_atts: List[str] = []
         if task and args.save_images:
             saved = _save_task_images(base_url, task, args.save_images, token=token)
             data["savedImages"] = saved
+        if task and args.save_attachments:
+            saved_atts = _save_task_attachments(base_url, task, args.save_attachments, token=token)
+            data["savedAttachments"] = saved_atts
         if args.as_json:
             _print_json(data)
             return 0
@@ -370,24 +456,117 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("No claimable tasks available.")
             return 0
         print("Claimed task:")
-        _print_task_summary(task, saved_images=saved)
+        _print_task_summary(task, saved_images=saved, saved_attachments=saved_atts)
         return 0
 
     if args.command == "show":
-        inc = "1" if args.include_images else "0"
-        code, data, _ = _request(base_url, f"/api/tasks/{args.task_id}?include_images={inc}", token=token)
+        inc_img = "1" if args.include_images else "0"
+        inc_att = "1" if args.include_attachments else "0"
+        code, data, _ = _request(
+            base_url,
+            f"/api/tasks/{args.task_id}?include_images={inc_img}&include_attachments={inc_att}",
+            token=token,
+        )
         if code >= 400:
             _print_json(data)
             return 1
         task = data.get("task", {})
         saved: List[str] = []
+        saved_atts: List[str] = []
         if args.save_images:
             saved = _save_task_images(base_url, task, args.save_images, token=token)
             data["savedImages"] = saved
+        if args.save_attachments:
+            saved_atts = _save_task_attachments(base_url, task, args.save_attachments, token=token)
+            data["savedAttachments"] = saved_atts
         if args.as_json:
             _print_json(data)
             return 0
-        _print_task_summary(task, saved_images=saved)
+        _print_task_summary(task, saved_images=saved, saved_attachments=saved_atts)
+        return 0
+
+    if args.command == "read-attachment":
+        task_id = args.task_id
+        att_ref = (args.att_ref or "").strip()
+        if att_ref:
+            quoted_ref = urllib.parse.quote(att_ref, safe="")
+            code, data, _ = _request(base_url, f"/api/tasks/{task_id}/attachments/{quoted_ref}?as=json", token=token)
+            if code >= 400:
+                _print_json(data)
+                return 1
+            if args.out:
+                out_path = Path(args.out)
+                raw_name = str(data.get("name") or att_ref).replace("\\", "/").split("/")[-1]
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name).strip(" .") or "attachment"
+                if out_path.is_dir() or args.out.endswith(("/", "\\")):
+                    out_path.mkdir(parents=True, exist_ok=True)
+                    target = out_path / safe_name
+                else:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    target = out_path
+                if isinstance(data.get("content"), str):
+                    target.write_bytes(data["content"].encode("utf-8"))
+                elif isinstance(data.get("contentBase64"), str):
+                    target.write_bytes(base64.b64decode(data["contentBase64"]))
+                else:
+                    dl_url = data.get("downloadUrl") or data.get("url")
+                    raw_bytes, _ = _download_bytes(base_url, str(dl_url), token=token)
+                    target.write_bytes(raw_bytes)
+                data["savedTo"] = str(target)
+                if args.as_json:
+                    _print_json(data)
+                else:
+                    print(f"Saved attachment {data.get('name')} -> {target}")
+                return 0
+            if args.as_json:
+                _print_json(data)
+                return 0
+            if isinstance(data.get("content"), str):
+                if not args.raw:
+                    print(f"=== {data.get('name')} ({data.get('size', 0)} bytes, {data.get('mimeType')}) ===")
+                print(data["content"])
+                return 0
+            if data.get("encoding") == "base64":
+                print(
+                    f"Binary attachment: {data.get('name')} ({data.get('size', 0)} bytes, {data.get('mimeType')}). "
+                    f"Use `--out <path>` or download {data.get('downloadUrl')}."
+                )
+                return 0
+            print(
+                f"Attachment {data.get('name')} content omitted ({data.get('contentOmittedReason', 'unavailable')}). "
+                f"Use `--out <path>` or download {data.get('downloadUrl')}."
+            )
+            return 0
+
+        code, data, _ = _request(base_url, f"/api/tasks/{task_id}/attachments?include_content=1", token=token)
+        if code >= 400:
+            _print_json(data)
+            return 1
+        atts = data.get("attachments") or []
+        if args.out:
+            saved_paths = _save_task_attachments(base_url, {"id": task_id, "attachments": atts}, args.out, token=token)
+            data["savedAttachments"] = saved_paths
+            if args.as_json:
+                _print_json(data)
+            else:
+                print(f"Saved {len(saved_paths)} attachment(s) to {args.out}:")
+                for p in saved_paths:
+                    print(f"  - {p}")
+            return 0
+        if args.as_json:
+            _print_json(data)
+            return 0
+        if not atts:
+            print("No attachments on this task.")
+            return 0
+        for idx, att in enumerate(atts):
+            if not args.raw:
+                print(f"=== [{idx}] {att.get('name')} ({att.get('size', 0)} bytes, {att.get('mimeType')}) ===")
+            if isinstance(att.get("content"), str):
+                print(att["content"])
+            else:
+                reason = att.get("contentOmittedReason") or "binary"
+                print(f"[{reason}] Download via `--out <dir>` or {att.get('downloadUrl')}")
         return 0
 
     if args.command == "claim":
@@ -402,19 +581,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             "workspace": args.workspace,
             "leaseSeconds": args.lease,
         }
+        if args.include_attachments:
+            payload["includeAttachments"] = True
         code, data, _ = _request(base_url, f"/api/tasks/{args.task_id}/claim", method="POST", payload=payload, token=token)
         if code >= 400:
             _print_json(data)
             return 1
         task = data.get("task", {})
         saved: List[str] = []
+        saved_atts: List[str] = []
         if args.save_images:
             saved = _save_task_images(base_url, task, args.save_images, token=token)
             data["savedImages"] = saved
+        if args.save_attachments:
+            saved_atts = _save_task_attachments(base_url, task, args.save_attachments, token=token)
+            data["savedAttachments"] = saved_atts
         if args.as_json:
             _print_json(data)
             return 0
-        _print_task_summary(task, saved_images=saved)
+        _print_task_summary(task, saved_images=saved, saved_attachments=saved_atts)
         return 0
 
     if args.command == "progress":
@@ -491,15 +676,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "add":
+        attachments_payload: List[Dict[str, Any]] = []
+        for fpath_str in args.attach:
+            fpath = Path(fpath_str)
+            if not fpath.is_file():
+                print(f"Error: attachment file not found: {fpath}", file=sys.stderr)
+                return 2
+            mime, _ = mimetypes.guess_type(fpath.name)
+            attachments_payload.append(
+                {
+                    "name": fpath.name,
+                    "mimeType": mime or "application/octet-stream",
+                    "dataBase64": base64.b64encode(fpath.read_bytes()).decode("ascii"),
+                }
+            )
         payload = {
             "title": args.title,
             "description": args.desc,
             "moduleTag": args.tag,
             "priority": args.priority,
+            "type": args.type,
             "agentReady": not args.no_agent_ready,
             "targetAgent": args.target_agent,
             "acceptanceCriteria": args.acceptance,
             "contextFiles": args.context_file,
+            "attachments": attachments_payload,
             "actor": args.actor,
         }
         code, data, _ = _request(base_url, "/api/tasks", method="POST", payload=payload, token=token)

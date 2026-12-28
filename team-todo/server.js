@@ -142,6 +142,24 @@ function sanitizeImages(images) {
     .slice(0, 6);
 }
 
+function sanitizeAttachments(attachments) {
+  if (!Array.isArray(attachments)) return [];
+  return attachments
+    .filter((item) => item && typeof item === 'object' && typeof item.name === 'string')
+    .slice(0, 10)
+    .map((item) => ({
+      id: String(item.id || crypto.randomUUID()),
+      name: String(item.name).slice(0, 160),
+      mimeType: String(item.mimeType || 'application/octet-stream'),
+      size: Number(item.size || 0),
+      ext: String(item.ext || ''),
+      isText: Boolean(item.isText),
+      dataUrl: typeof item.dataUrl === 'string' ? item.dataUrl : undefined,
+      content: typeof item.content === 'string' ? item.content : undefined,
+      uploadedAt: String(item.uploadedAt || new Date().toISOString()),
+    }));
+}
+
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = urlObj.pathname;
@@ -175,6 +193,7 @@ const server = http.createServer(async (req, res) => {
       const rawDesc = String(body.description || '').trim();
       const rawNote = String(body.note || body.moduleTag || '').trim();
       const images = sanitizeImages(body.images);
+      const attachments = sanitizeAttachments(body.attachments);
 
       let title = rawTitle;
       if (!title) {
@@ -182,8 +201,13 @@ const server = http.createServer(async (req, res) => {
           title = rawNote;
         } else if (images.length > 0) {
           title = `截图待办 (${images.length}张)`;
+        } else if (attachments.length > 0) {
+          title =
+            attachments.length === 1
+              ? `附件待办：${attachments[0].name}`
+              : `附件待办 (${attachments.length}个文件)`;
         } else {
-          sendJson(res, 400, { error: '请输入文字、备注或粘贴一张图片' });
+          sendJson(res, 400, { error: '请输入文字、备注、图片或上传附件' });
           return;
         }
       }
@@ -197,6 +221,7 @@ const server = http.createServer(async (req, res) => {
         moduleTag: rawNote,
         priority: ['high', 'medium', 'low'].includes(body.priority) ? body.priority : 'medium',
         images,
+        attachments,
         status: 'unclaimed', // unclaimed | claimed | completed
         assignee: null, // null | 'WX' | 'Amoe'
         createdBy: actor,
@@ -212,12 +237,13 @@ const server = http.createServer(async (req, res) => {
       data.tasks.unshift(task);
       const notePart = task.moduleTag ? ` [备注: ${task.moduleTag}]` : '';
       const imgPart = images.length > 0 ? ` [附 ${images.length} 张图片]` : '';
+      const attPart = attachments.length > 0 ? ` [附 ${attachments.length} 个文件]` : '';
       data.logs.unshift(
         makeLog({
           actor,
           action: 'add',
           task,
-          details: `新建任务${notePart}${imgPart}`,
+          details: `新建任务${notePart}${imgPart}${attPart}`,
         })
       );
       data.version += 1;
@@ -538,6 +564,14 @@ const server = http.createServer(async (req, res) => {
         if (JSON.stringify(nextImages) !== JSON.stringify(task.images || [])) {
           changes.push(`更新了附件图片（${prevCount} → ${nextImages.length} 张）`);
           task.images = nextImages;
+        }
+      }
+      if (body.attachments !== undefined) {
+        const nextAtts = sanitizeAttachments(body.attachments);
+        const prevAtts = Array.isArray(task.attachments) ? task.attachments : [];
+        if (JSON.stringify(nextAtts.map((a) => a.id)) !== JSON.stringify(prevAtts.map((a) => a.id))) {
+          changes.push(`更新了文件附件（${prevAtts.length} → ${nextAtts.length} 个）`);
+          task.attachments = nextAtts;
         }
       }
 

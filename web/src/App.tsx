@@ -18,6 +18,12 @@ import type {
   ToastItem,
 } from "./types";
 import { api } from "./utils/api";
+
+function isTodoBoardUrl(): boolean {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  return path === "/board" || path === "/team-todo" || window.location.hash === "#todo";
+}
+
 function playMentionChime(): void {
   try {
     const AudioCtx = window.AudioContext;
@@ -73,7 +79,7 @@ export function App() {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [roomModalOpen, setRoomModalOpen] = useState(false);
-  const [todoOpen, setTodoOpen] = useState(() => window.location.hash === "#todo");
+  const [todoOpen, setTodoOpen] = useState(() => isTodoBoardUrl());
   const [todoUnclaimedCount, setTodoUnclaimedCount] = useState(0);
   const [externalMention, setExternalMention] = useState<{ name: string; seq: number } | null>(null);
 
@@ -144,6 +150,20 @@ export function App() {
     } catch {
       // Ignore when standalone Vite or offline
     }
+  }, []);
+
+  const openTodoBoard = useCallback(() => {
+    if (!isTodoBoardUrl()) {
+      window.history.pushState({ todoOpen: true }, "", "/board");
+    }
+    setTodoOpen(true);
+  }, []);
+
+  const closeTodoBoard = useCallback(() => {
+    if (isTodoBoardUrl()) {
+      window.history.pushState({ todoOpen: false }, "", "/");
+    }
+    setTodoOpen(false);
   }, []);
 
   const selectRoom = useCallback(
@@ -348,18 +368,30 @@ export function App() {
   }, [bootstrap, loadTodoSummary]);
 
   useEffect(() => {
+    const syncFromUrl = () => {
+      setTodoOpen(isTodoBoardUrl());
+    };
+    window.addEventListener("popstate", syncFromUrl);
+    window.addEventListener("hashchange", syncFromUrl);
+    return () => {
+      window.removeEventListener("popstate", syncFromUrl);
+      window.removeEventListener("hashchange", syncFromUrl);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!todoOpen) {
       void loadTodoSummary();
       return;
     }
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
-        setTodoOpen(false);
+        closeTodoBoard();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [todoOpen, loadTodoSummary]);
+  }, [todoOpen, loadTodoSummary, closeTodoBoard]);
 
   const currentRoom = useMemo(
     () => rooms.find((r) => r.id === currentRoomId),
@@ -573,7 +605,7 @@ export function App() {
         onOpenInviteMembers={() => setInviteOpen(true)}
         onSendMessage={handleSendMessage}
         onCreateTaskFromMessage={(msg) => void handleCreateTaskFromMessage(msg)}
-        onOpenTodoBoard={() => setTodoOpen(true)}
+        onOpenTodoBoard={openTodoBoard}
         todoUnclaimedCount={todoUnclaimedCount}
         externalInsertMention={externalMention}
       />
@@ -674,7 +706,7 @@ export function App() {
               <button
                 type="button"
                 className="pill-btn"
-                onClick={() => setTodoOpen(false)}
+                onClick={closeTodoBoard}
               >
                 ← 返回群聊
               </button>
@@ -693,7 +725,7 @@ export function App() {
               <button
                 type="button"
                 className="avatar-popup-close"
-                onClick={() => setTodoOpen(false)}
+                onClick={closeTodoBoard}
                 title="关闭看板 (Esc)"
                 aria-label="关闭看板"
               >

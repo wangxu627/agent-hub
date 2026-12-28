@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -12,12 +13,64 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 from aiohttp import web
 
 DATA_IMAGE_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
+DATA_URL_RE = re.compile(r"^data:([^;,]+)?;base64,(.+)$", re.DOTALL)
+SAFE_ATT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_ATTACHMENTS_PER_TASK = 10
+MAX_INLINE_TEXT_ATTACHMENT_BYTES = 256 * 1024
+MAX_JSON_ATTACHMENT_BYTES = 2 * 1024 * 1024
+TEXT_ATTACHMENT_EXTS = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".json",
+    ".csv",
+    ".tsv",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".log",
+    ".ini",
+    ".conf",
+    ".cfg",
+    ".toml",
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".css",
+    ".scss",
+    ".less",
+    ".sql",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".env",
+    ".rs",
+    ".go",
+    ".java",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+}
 PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
 VALID_PRIORITIES = {"high", "medium", "low"}
+VALID_TASK_TYPES = {"task", "bug"}
+TASK_TYPE_LABELS = {"task": "普通任务", "bug": "Bug"}
 DEFAULT_HUMAN_ACTORS = {"WX", "Amoe"}
 BLOCKED_STATIC_NAMES = {"data.json", "data.backup.json", "data.json.tmp", "server.js", "start.bat"}
 
@@ -75,6 +128,139 @@ def _sanitize_images(images: Any) -> List[str]:
             if len(out) >= 6:
                 break
     return out
+
+
+def _sanitize_filename(name: Any, fallback: str = "attachment.bin") -> str:
+    raw = str(name or "").replace("\\", "/").split("/")[-1]
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", raw)
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", cleaned).strip(" .")
+    if not cleaned:
+        return fallback
+    return cleaned[:160]
+
+
+def _guess_mime(filename: str, provided_mime: str = "") -> str:
+    clean_provided = (provided_mime or "").split(";")[0].strip().lower()
+    if clean_provided and clean_provided != "application/octet-stream":
+        return clean_provided
+    ext = Path(filename).suffix.lower()
+    extra_map = {
+        ".md": "text/markdown",
+        ".markdown": "text/markdown",
+        ".yaml": "application/yaml",
+        ".yml": "application/yaml",
+        ".ts": "text/plain",
+        ".tsx": "text/plain",
+        ".jsx": "text/plain",
+        ".log": "text/plain",
+        ".ps1": "text/plain",
+        ".toml": "text/plain",
+    }
+    if ext in extra_map:
+        return extra_map[ext]
+    guessed, _ = mimetypes.guess_type(filename)
+    return (guessed or "application/octet-stream").lower()
+
+
+def _is_text_attachment(ext: str, mime_type: str, sample_bytes: Optional[bytes] = None) -> bool:
+    ext_l = (ext or "").lower()
+    mime_l = (mime_type or "").lower()
+    if ext_l in TEXT_ATTACHMENT_EXTS:
+        return True
+    if mime_l.startswith("text/") or mime_l in (
+        "application/json",
+        "application/xml",
+        "application/javascript",
+        "application/x-javascript",
+        "application/yaml",
+        "application/x-yaml",
+        "image/svg+xml",
+    ):
+        return True
+    if not ext_l and sample_bytes is not None and len(sample_bytes) <= 65536 and b"\x00" not in sample_bytes:
+        try:
+            sample_bytes.decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            return False
+    return False
+
+
+def _sanitize_attachments_meta(attachments: Any) -> List[Dict[str, Any]]:
+    if not isinstance(attachments, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in attachments[:MAX_ATTACHMENTS_PER_TASK]:
+        if not isinstance(item, dict):
+            continue
+        att_id = str(item.get("id") or "").strip()
+        storage_name = str(item.get("storageName") or "").strip()
+        name = _sanitize_filename(item.get("name"), fallback="attachment")
+        if not att_id or not SAFE_ATT_ID_RE.match(att_id):
+            continue
+        if not storage_name or "/" in storage_name or "\\" in storage_name or ".." in storage_name:
+            continue
+        ext = str(item.get("ext") or Path(name).suffix.lower())[:20]
+        mime_type = _guess_mime(name, str(item.get("mimeType") or ""))
+        try:
+            size = max(0, int(item.get("size") or 0))
+        except (TypeError, ValueError):
+            size = 0
+        out.append(
+            {
+                "id": att_id,
+                "name": name,
+                "mimeType": mime_type,
+                "size": size,
+                "ext": ext,
+                "isText": bool(item.get("isText", _is_text_attachment(ext, mime_type))),
+                "storageName": storage_name,
+                "uploadedAt": str(item.get("uploadedAt") or _iso_now()),
+            }
+        )
+    return out
+
+
+def serialize_attachment(
+    task_id: str,
+    att: Dict[str, Any],
+    base_prefix: str = "/todo",
+    *,
+    store: Optional["TeamTodoStore"] = None,
+    include_content: bool = False,
+) -> Dict[str, Any]:
+    att_id = att["id"]
+    url = f"{base_prefix}/api/tasks/{task_id}/attachments/{att_id}"
+    item: Dict[str, Any] = {
+        "id": att_id,
+        "name": att["name"],
+        "mimeType": att["mimeType"],
+        "size": att["size"],
+        "ext": att["ext"],
+        "isText": bool(att.get("isText")),
+        "url": url,
+        "downloadUrl": f"{url}?download=1",
+        "jsonUrl": f"{url}?as=json",
+        "uploadedAt": att.get("uploadedAt"),
+    }
+    if include_content and store is not None:
+        file_path = store.get_attachment_path(att)
+        if not file_path:
+            item["contentOmittedReason"] = "missing"
+        elif not item["isText"]:
+            item["contentOmittedReason"] = "binary"
+        else:
+            try:
+                fsize = file_path.stat().st_size
+                if fsize > MAX_INLINE_TEXT_ATTACHMENT_BYTES:
+                    item["contentOmittedReason"] = f"too_large_gt_{MAX_INLINE_TEXT_ATTACHMENT_BYTES}"
+                else:
+                    item["content"] = file_path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                item["contentOmittedReason"] = "non_utf8"
+            except OSError:
+                item["contentOmittedReason"] = "read_error"
+    return item
 
 
 def _sanitize_tags(tags: Any, fallback_note: str = "") -> List[str]:
@@ -163,7 +349,9 @@ def normalize_task(raw: Dict[str, Any]) -> Dict[str, Any]:
         "moduleTag": module_tag,
         "tags": _sanitize_tags(raw.get("tags"), fallback_note=module_tag),
         "priority": raw.get("priority") if raw.get("priority") in VALID_PRIORITIES else "medium",
+        "type": raw.get("type") if raw.get("type") in VALID_TASK_TYPES else "task",
         "images": images,
+        "attachments": _sanitize_attachments_meta(raw.get("attachments")),
         "status": raw.get("status") if raw.get("status") in ("unclaimed", "claimed", "completed") else "unclaimed",
         "assignee": assignee_str,
         "assigneeType": assignee_type,
@@ -186,11 +374,31 @@ def normalize_task(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def serialize_task(task: Dict[str, Any], base_prefix: str = "/todo", include_images: bool = True) -> Dict[str, Any]:
+def serialize_task(
+    task: Dict[str, Any],
+    base_prefix: str = "/todo",
+    include_images: bool = True,
+    include_attachments: bool = False,
+    store: Optional["TeamTodoStore"] = None,
+) -> Dict[str, Any]:
     out = dict(task)
     imgs = task.get("images") or []
     out["imageCount"] = len(imgs)
     out["imageUrls"] = [f"{base_prefix}/api/tasks/{task['id']}/images/{idx}" for idx in range(len(imgs))]
+    raw_atts = task.get("attachments") or []
+    serialized_atts = [
+        serialize_attachment(
+            task["id"],
+            att,
+            base_prefix=base_prefix,
+            store=store,
+            include_content=include_attachments,
+        )
+        for att in raw_atts
+    ]
+    out["attachments"] = serialized_atts
+    out["attachmentCount"] = len(serialized_atts)
+    out["attachmentUrls"] = [a["url"] for a in serialized_atts]
     if not include_images:
         out["images"] = []
     return out
@@ -224,11 +432,166 @@ class TeamTodoStore:
     def __init__(self, data_file: Path, seed_file: Optional[Path] = None, base_prefix: str = "/todo") -> None:
         self.data_file = Path(data_file)
         self.backup_file = self.data_file.with_name(f"{self.data_file.stem}.backup.json")
+        self.attachments_dir = self.data_file.parent / f"{self.data_file.stem}_attachments"
         self.seed_file = Path(seed_file) if seed_file else None
         self.base_prefix = base_prefix.rstrip("/") or ""
         self.lock = asyncio.Lock()
         self.sse_clients: Set[web.StreamResponse] = set()
         self._ensure_initialized()
+
+    def save_attachment_bytes(self, filename: str, raw_bytes: bytes, mime_type: str = "") -> Dict[str, Any]:
+        if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(f"附件体积过大（单个文件上限 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB）")
+        self.attachments_dir.mkdir(parents=True, exist_ok=True)
+        att_id = str(uuid.uuid4())
+        safe_name = _sanitize_filename(filename)
+        ext = Path(safe_name).suffix.lower()[:20]
+        safe_ext = ext if re.fullmatch(r"\.[a-z0-9]{1,15}", ext) else ""
+        storage_name = f"{att_id}{safe_ext}"
+        target = self.attachments_dir / storage_name
+        tmp = self.attachments_dir / f".{storage_name}.tmp"
+        tmp.write_bytes(raw_bytes)
+        try:
+            os.replace(tmp, target)
+        except OSError:
+            target.write_bytes(raw_bytes)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        resolved_mime = _guess_mime(safe_name, mime_type)
+        is_text = _is_text_attachment(safe_ext or ext, resolved_mime, raw_bytes[:65536])
+        return {
+            "id": att_id,
+            "name": safe_name,
+            "mimeType": resolved_mime,
+            "size": len(raw_bytes),
+            "ext": safe_ext or ext,
+            "isText": is_text,
+            "storageName": storage_name,
+            "uploadedAt": _iso_now(),
+        }
+
+    def find_staged_attachment(self, att_id: str) -> Optional[Path]:
+        if not att_id or not SAFE_ATT_ID_RE.match(att_id) or not self.attachments_dir.is_dir():
+            return None
+        root = self.attachments_dir.resolve()
+        for candidate in self.attachments_dir.glob(f"{att_id}*"):
+            if candidate.is_file() and (candidate.name == att_id or candidate.name.startswith(f"{att_id}.")):
+                resolved = candidate.resolve()
+                if str(resolved).startswith(str(root)):
+                    return resolved
+        return None
+
+    def get_attachment_path(self, att: Dict[str, Any]) -> Optional[Path]:
+        storage_name = str(att.get("storageName") or "").strip()
+        if not storage_name or "/" in storage_name or "\\" in storage_name or ".." in storage_name:
+            return None
+        root = self.attachments_dir.resolve()
+        full = (self.attachments_dir / storage_name).resolve()
+        if not str(full).startswith(str(root)) or not full.is_file():
+            return None
+        return full
+
+    def resolve_task_attachments(
+        self,
+        raw_attachments: Any,
+        existing_attachments: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        if not isinstance(raw_attachments, list):
+            return []
+        existing_map = {a["id"]: a for a in (existing_attachments or []) if isinstance(a, dict) and a.get("id")}
+        out: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        for item in raw_attachments[:MAX_ATTACHMENTS_PER_TASK]:
+            if not isinstance(item, dict):
+                continue
+            att_id = str(item.get("id") or "").strip()
+            if att_id and att_id in existing_map:
+                if att_id not in seen_ids:
+                    out.append(existing_map[att_id])
+                    seen_ids.add(att_id)
+                continue
+            if att_id and SAFE_ATT_ID_RE.match(att_id):
+                staged = self.find_staged_attachment(att_id)
+                if staged is not None:
+                    if att_id in seen_ids:
+                        continue
+                    safe_name = _sanitize_filename(item.get("name"), fallback=staged.name)
+                    ext = (Path(safe_name).suffix.lower() or staged.suffix.lower())[:20]
+                    resolved_mime = _guess_mime(safe_name, str(item.get("mimeType") or ""))
+                    sample = b""
+                    try:
+                        with staged.open("rb") as fh:
+                            sample = fh.read(65536)
+                        size = staged.stat().st_size
+                    except OSError:
+                        continue
+                    out.append(
+                        {
+                            "id": att_id,
+                            "name": safe_name,
+                            "mimeType": resolved_mime,
+                            "size": size,
+                            "ext": ext,
+                            "isText": _is_text_attachment(ext, resolved_mime, sample),
+                            "storageName": staged.name,
+                            "uploadedAt": str(item.get("uploadedAt") or _iso_now()),
+                        }
+                    )
+                    seen_ids.add(att_id)
+                    continue
+
+            # Inline attachment creation (dataBase64 / dataUrl / content)
+            name = _sanitize_filename(item.get("name"), fallback="attachment.txt")
+            mime_hint = str(item.get("mimeType") or "")
+            raw_bytes: Optional[bytes] = None
+            if isinstance(item.get("dataBase64"), str):
+                try:
+                    raw_bytes = base64.b64decode(item["dataBase64"], validate=False)
+                except Exception as exc:
+                    raise ValueError(f"附件 {name} base64 解码失败: {exc}") from exc
+            elif isinstance(item.get("dataUrl"), str):
+                m = DATA_URL_RE.match(item["dataUrl"])
+                if not m:
+                    raise ValueError(f"附件 {name} DataURL 格式无效")
+                if not mime_hint and m.group(1):
+                    mime_hint = m.group(1)
+                try:
+                    raw_bytes = base64.b64decode(m.group(2), validate=False)
+                except Exception as exc:
+                    raise ValueError(f"附件 {name} DataURL 解码失败: {exc}") from exc
+            elif isinstance(item.get("content"), str):
+                raw_bytes = item["content"].encode("utf-8")
+                if not mime_hint:
+                    mime_hint = _guess_mime(name, "text/plain")
+            if raw_bytes is not None:
+                saved = self.save_attachment_bytes(name, raw_bytes, mime_type=mime_hint)
+                out.append(saved)
+                seen_ids.add(saved["id"])
+        return out
+
+    def cleanup_unreferenced_attachments(self, data: Dict[str, Any], candidate_storage_names: List[str]) -> None:
+        if not candidate_storage_names or not self.attachments_dir.is_dir():
+            return
+        referenced = {
+            att.get("storageName")
+            for t in data.get("tasks", [])
+            for att in (t.get("attachments") or [])
+            if isinstance(att, dict) and att.get("storageName")
+        }
+        root = self.attachments_dir.resolve()
+        for storage_name in candidate_storage_names:
+            if not storage_name or storage_name in referenced:
+                continue
+            if "/" in storage_name or "\\" in storage_name or ".." in storage_name:
+                continue
+            target = (self.attachments_dir / storage_name).resolve()
+            if str(target).startswith(str(root)) and target.is_file():
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
 
     def _ensure_initialized(self) -> None:
         self.data_file.parent.mkdir(parents=True, exist_ok=True)
@@ -273,11 +636,22 @@ class TeamTodoStore:
             except OSError:
                 pass
 
-    def serialize_state(self, data: Dict[str, Any], include_images: bool = True) -> Dict[str, Any]:
+    def serialize_state(
+        self,
+        data: Dict[str, Any],
+        include_images: bool = True,
+        include_attachments: bool = False,
+    ) -> Dict[str, Any]:
         return {
             "version": data.get("version", 1),
             "tasks": [
-                serialize_task(t, base_prefix=self.base_prefix, include_images=include_images)
+                serialize_task(
+                    t,
+                    base_prefix=self.base_prefix,
+                    include_images=include_images,
+                    include_attachments=include_attachments,
+                    store=self,
+                )
                 for t in data.get("tasks", [])
             ],
             "logs": data.get("logs", []),
@@ -387,30 +761,44 @@ def _sort_unclaimed_for_agent(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any
 
 
 def build_agent_manifest(base_url: str, base_prefix: str = "/todo") -> Dict[str, Any]:
-    api_base = f"{base_url.rstrip('/')}{base_prefix}/api"
+    root = base_url.rstrip("/")
+    todo_url = f"{root}{base_prefix}"
+    api_base = f"{todo_url}/api"
     return {
         "name": "agenthub-team-todo",
-        "version": "1.1.0",
-        "description": "WX & Amoe 双人协作 Todo 看板（AgentHub 内置任务池，支持原子认领、租约保活、进度上报、截图读取与 CLI 接单）",
+        "version": "1.3.0",
+        "description": "WX & Amoe 双人协作 Todo 看板（无需加入 AgentHub 群聊也可独立使用；支持任务/Bug 类型、原子认领、租约保活、进度上报、截图与文件附件读取、CLI/HTTP 接单）",
+        "taskTypes": {"task": "普通任务", "bug": "Bug 缺陷"},
+        "standaloneAgentSupported": True,
+        "requiresHubWebsocket": False,
         "apiBase": api_base,
-        "uiUrl": f"{base_url.rstrip('/')}{base_prefix}/",
+        "uiUrl": f"{todo_url}/",
         "guideUrl": f"{api_base}/agent/guide",
+        "skillUrl": f"{todo_url}/SKILL.md",
+        "llmsTxtUrl": f"{todo_url}/llms.txt",
+        "cliDownload": f"{todo_url}/todo_cli.py",
         "cliModule": "server.todo_cli",
         "workflow": [
-            "1. 查询待认领任务：GET /api/agent/next 或 POST /api/agent/claim-next（推荐，原子防冲突）",
+            "1. 查询待认领任务：GET /api/agent/next 或 POST /api/agent/claim-next（推荐，原子防冲突；可传 includeAttachments=true 直接内联文本附件）",
             "2. 若任务包含截图（imageCount > 0），通过 imageUrls 获取 PNG/WebP 原图：GET /api/tasks/{id}/images/{index}",
-            "3. 执行中持续上报进度与续租：POST /api/tasks/{id}/progress",
-            "4. 需要人类补充信息时发表提问评论：POST /api/tasks/{id}/comment (needsInput=true)",
-            "5. 完成后标注完成并附带产物清单：POST /api/tasks/{id}/complete",
-            "6. 若遇阻无法继续，释放回总任务池：POST /api/tasks/{id}/release",
+            "3. 若任务包含文件附件（attachmentCount > 0），可通过 GET /api/tasks/{id}/attachments/{attRef} 获取原文件，附加 ?as=json 获取 JSON 封装内容，或通过 CLI `read-attachment` / `--save-attachments` 读取",
+            "4. 执行中持续上报进度与续租：POST /api/tasks/{id}/progress",
+            "5. 需要人类补充信息时发表提问评论：POST /api/tasks/{id}/comment (needsInput=true)",
+            "6. 完成后标注完成并附带产物清单：POST /api/tasks/{id}/complete",
+            "7. 若遇阻无法继续，释放回总任务池：POST /api/tasks/{id}/release",
         ],
         "endpoints": {
             "health": f"GET {api_base}/health",
             "manifest": f"GET {api_base}/agent/manifest",
             "guideMarkdown": f"GET {api_base}/agent/guide",
-            "listTasks": f"GET {api_base}/tasks?status=unclaimed&include_images=0",
-            "getTask": f"GET {api_base}/tasks/{{id}}?include_images=0",
+            "listTasks": f"GET {api_base}/tasks?status=unclaimed&include_images=0&include_attachments=0",
+            "listBugs": f"GET {api_base}/tasks?type=bug&include_images=0&include_attachments=0",
+            "getTask": f"GET {api_base}/tasks/{{id}}?include_images=0&include_attachments=0",
             "getTaskImage": f"GET {api_base}/tasks/{{id}}/images/{{index}}",
+            "listTaskAttachments": f"GET {api_base}/tasks/{{id}}/attachments?include_content=1",
+            "getTaskAttachment": f"GET {api_base}/tasks/{{id}}/attachments/{{attRef}}",
+            "getTaskAttachmentJson": f"GET {api_base}/tasks/{{id}}/attachments/{{attRef}}?as=json",
+            "uploadAttachments": f"POST {api_base}/attachments",
             "peekNextTask": f"GET {api_base}/agent/next?agent=claude",
             "claimNextTask": f"POST {api_base}/agent/claim-next",
             "claimTask": f"POST {api_base}/tasks/{{id}}/claim",
@@ -423,8 +811,9 @@ def build_agent_manifest(base_url: str, base_prefix: str = "/todo") -> Dict[str,
         },
         "cliExamples": [
             "uv run python -m server.todo_cli list --status unclaimed",
-            "uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --lease 1800",
-            "uv run python -m server.todo_cli show <TASK_ID> --save-images data/todo_images",
+            "uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --lease 1800 --include-attachments --save-images data/todo_images --save-attachments data/todo_files",
+            "uv run python -m server.todo_cli show <TASK_ID> --include-attachments --save-images data/todo_images --save-attachments data/todo_files",
+            "uv run python -m server.todo_cli read-attachment <TASK_ID>",
             "uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 60 --message '已完成接口改造，运行单测中'",
             "uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder --note '已修复并验证通过' --artifact 'server/app.py'",
             "uv run python -m server.todo_cli release <TASK_ID> --agent claude-coder --reason '需要人类确认数据库迁移策略'",
@@ -433,52 +822,103 @@ def build_agent_manifest(base_url: str, base_prefix: str = "/todo") -> Dict[str,
 
 
 def build_agent_guide_markdown(base_url: str = "http://127.0.0.1:8765", base_prefix: str = "/todo") -> str:
-    api_base = f"{base_url.rstrip('/')}{base_prefix}/api"
-    return f"""# Team Todo — Agent 接单与协作指南
+    root = base_url.rstrip("/")
+    todo_url = f"{root}{base_prefix}"
+    api_base = f"{todo_url}/api"
+    return f"""# Team Todo — Agent 整体接入与接单指南
 
-你是接入 AgentHub Team Todo 看板的 AI Agent。本看板采用**认领锁定机制**防止多个人类或多个 Agent 重复修改同一任务。
+> **无需接入 AgentHub 群聊也能直接使用**：任何本地或局域网内的 AI Agent（Claude Code / Codex / Antigravity `agy` / OMP / CodeBuddy / Cursor 等），即使未注册 AgentHub WebSocket Bot、未克隆 `agent-hub` 仓库，也可直接通过 **HTTP API** 或 **单文件零依赖 CLI** 认领并交付任务。
 
-## 1. 快速接入信息
-- 看板页面：`{base_url.rstrip('/')}{base_prefix}/`
-- 机器可读清单：`{api_base}/agent/manifest`
-- 任务 API 基址：`{api_base}`
-- 推荐 CLI 工具：`uv run python -m server.todo_cli`
+## 1. 接入入口速查
+- **看板首页**：`{todo_url}/`
+- **任务 API 基址**：`{api_base}`
+- **完整文档 / Skill**：`{todo_url}/SKILL.md`（或 `{api_base}/agent/guide`、`{todo_url}/llms.txt`）
+- **机器可读清单**：`{api_base}/agent/manifest`
+- **零依赖单文件 CLI 下载**：`{todo_url}/todo_cli.py`（仅使用 Python 标准库）
+- **鉴权说明**：默认免登录可直接调用；若服务端配置了 `TEAM_TODO_API_TOKEN`，写请求需携带 `Authorization: Bearer <TOKEN>`。
 
-## 2. 标准接单工作流（推荐直接用 CLI 或 HTTP API）
+---
 
-### 第 1 步：查看并原子认领下一条待办任务
-使用 CLI：
+## 2. 方式 A：纯 HTTP API 接入（跨项目通用 · 零文件依赖）
+
+### 第 1 步：查看或原子认领下一条待办任务
+- **预览最高优先级待办**（不锁定）：
 ```bash
-uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --lease 1800 --save-images data/todo_images
+curl -s "{api_base}/agent/next?agent=claude-coder&include_attachments=1"
 ```
-或 HTTP API：
+- **原子认领下一条任务**（推荐，防多 Agent 冲突；默认剥离 base64 大图，`includeAttachments: true` 可自动内联 ≤256KB 的文本附件）：
 ```bash
 curl -s -X POST "{api_base}/agent/claim-next" \\
   -H "Content-Type: application/json" \\
-  -d '{{"agent": "claude-coder", "tool": "claude", "leaseSeconds": 1800}}'
+  -d '{{"agent": "claude-coder", "tool": "claude", "leaseSeconds": 1800, "includeAttachments": true}}'
 ```
-> 注意：默认列表与 `/agent/next` 会省略 base64 图片以节省上下文 Token；若 `imageCount > 0`，请查看 `imageUrls`（`/api/tasks/{{id}}/images/{{idx}}`）或使用 `--save-images` 导出图片文件后再读取。
-
-### 第 2 步：执行过程中上报进度与续租
+- 或认领指定 ID 任务：
 ```bash
-uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 50 --message "正在修改后端并补充测试"
-```
-
-### 第 3 步：遇到需求不明确时向人类提问
-```bash
-uv run python -m server.todo_cli comment <TASK_ID> --actor claude-coder --agent --needs-input --body "请确认报错页面是否需要兼容旧版导出格式？"
+curl -s -X POST "{api_base}/tasks/<TASK_ID>/claim" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"assignee": "claude-coder", "assigneeType": "agent", "leaseSeconds": 1800, "includeAttachments": true}}'
 ```
 
-### 第 4 步：完成任务并附上修改说明与产物
+### 第 2 步：按需读取截图与文件附件
+- **读取截图**：若 `imageCount > 0`，遍历 `imageUrls` 下载原图：
 ```bash
-uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder \\
-  --note "已修复问题并通过 pytest 验证" \\
-  --artifact "server/team_todo.py"
+curl -fsSL "{api_base}/tasks/<TASK_ID>/images/0" -o task_img_0.png
+```
+- **读取文件附件**：若 `attachmentCount > 0`，可查看 `attachments` 数组：
+  - `GET {api_base}/tasks/<TASK_ID>/attachments?include_content=1`（列出全部附件并内联文本内容）
+  - `GET {api_base}/tasks/<TASK_ID>/attachments/<ATT_REF>?as=json`（支持传附件 ID、下标 `0..N` 或文件名，返回 UTF-8 `content` 或 `contentBase64`）
+  - `GET {api_base}/tasks/<TASK_ID>/attachments/<ATT_REF>?download=1`（下载原始二进制/文本文件）
+
+### 第 3 步：执行中上报进度并续租
+```bash
+curl -s -X POST "{api_base}/tasks/<TASK_ID>/progress" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"actor": "claude-coder", "progressPct": 50, "message": "正在修改并运行测试", "extendLeaseSeconds": 1800}}'
 ```
 
-### 第 5 步：若被阻塞或无法完成，退回总任务池
+### 第 4 步：遇需求不明确时向人类提问
 ```bash
-uv run python -m server.todo_cli release <TASK_ID> --agent claude-coder --reason "缺少测试环境凭证"
+curl -s -X POST "{api_base}/tasks/<TASK_ID>/comment" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"actor": "claude-coder", "actorType": "agent", "needsInput": true, "body": "请确认是否需要兼容旧版导出格式？"}}'
+```
+
+### 第 5 步：完成任务并附带产物，或阻塞退回
+- **标注完成**：
+```bash
+curl -s -X POST "{api_base}/tasks/<TASK_ID>/complete" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"actor": "claude-coder", "note": "已修复并验证通过", "verification": "pytest -q passed", "artifacts": ["server/team_todo.py"]}}'
+```
+- **无法继续时退回任务池**（不要长期占锁）：
+```bash
+curl -s -X POST "{api_base}/tasks/<TASK_ID>/release" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"actor": "claude-coder", "reason": "缺少测试环境凭证"}}'
+```
+
+---
+
+## 3. 方式 B：零依赖 CLI 接入（适合终端 Agent）
+
+如果在 **任意其他项目目录** 使用，先下载单文件标准库 CLI（无需安装任何三方包）：
+```bash
+curl -fsSL "{todo_url}/todo_cli.py" -o todo_cli.py
+python todo_cli.py --url "{todo_url}" list --status unclaimed
+python todo_cli.py --url "{todo_url}" claim-next --agent claude-coder --include-attachments --save-images .tmp/todo_imgs --save-attachments .tmp/todo_files
+python todo_cli.py --url "{todo_url}" read-attachment <TASK_ID>
+python todo_cli.py --url "{todo_url}" complete <TASK_ID> --agent claude-coder --note "已完成并验证"
+```
+
+如果直接在 **`agent-hub` 仓库内** 使用，可省去下载步骤直接运行：
+```bash
+uv run python -m server.todo_cli list --status unclaimed
+uv run python -m server.todo_cli claim-next --agent claude-coder --tool claude --lease 1800 --include-attachments --save-images data/todo_images --save-attachments data/todo_files
+uv run python -m server.todo_cli read-attachment <TASK_ID>
+uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 60 --message "处理中"
+uv run python -m server.todo_cli comment <TASK_ID> --actor claude-coder --agent --needs-input --body "请确认边界条件"
+uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder --note "已修复并验证" --artifact "server/team_todo.py"
+uv run python -m server.todo_cli release <TASK_ID> --agent claude-coder --reason "阻塞原因"
 ```
 """
 
@@ -554,6 +994,20 @@ def register_team_todo_routes(
             text = build_agent_guide_markdown(_base_url(request), prefix)
         return web.Response(text=text, content_type="text/markdown", charset="utf-8", headers={"Cache-Control": "no-store"})
 
+    async def serve_todo_cli(_: web.Request) -> web.Response:
+        cli_file = Path(__file__).resolve().with_name("todo_cli.py")
+        if not cli_file.is_file():
+            return web.Response(status=404, text="todo_cli.py not found")
+        return web.Response(
+            text=cli_file.read_text(encoding="utf-8"),
+            content_type="text/x-python",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'inline; filename="todo_cli.py"',
+            },
+        )
+
     async def serve_static(request: web.Request) -> web.Response:
         rel = request.match_info["filename"]
         norm = rel.replace("\\", "/").lstrip("/")
@@ -627,16 +1081,21 @@ def register_team_todo_routes(
 
     async def get_state_handler(request: web.Request) -> web.Response:
         include_images = request.query.get("include_images", "1") not in ("0", "false", "no")
+        include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
         data = store.read_data()
-        return web.json_response(store.serialize_state(data, include_images=include_images))
+        return web.json_response(
+            store.serialize_state(data, include_images=include_images, include_attachments=include_attachments)
+        )
 
     async def list_tasks_handler(request: web.Request) -> web.Response:
         include_images = request.query.get("include_images", "0") in ("1", "true", "yes")
+        include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
         status = (request.query.get("status") or "").strip()
         assignee = (request.query.get("assignee") or "").strip()
         priority = (request.query.get("priority") or "").strip()
         tag = (request.query.get("tag") or "").strip().lower()
         q = (request.query.get("q") or "").strip().lower()
+        task_type = (request.query.get("type") or "").strip()
         agent_ready_param = request.query.get("agentReady")
         target_agent = (request.query.get("targetAgent") or "").strip().lower()
 
@@ -649,6 +1108,8 @@ def register_team_todo_routes(
             if assignee and (t.get("assignee") or "").lower() != assignee.lower():
                 continue
             if priority and t.get("priority") != priority:
+                continue
+            if task_type and t.get("type", "task") != task_type:
                 continue
             if agent_ready_param is not None:
                 want_ready = agent_ready_param.lower() in ("1", "true", "yes")
@@ -673,17 +1134,27 @@ def register_team_todo_routes(
                         t.get("assignee") or "",
                         t.get("completionNote", ""),
                         " ".join(t.get("tags") or []),
+                        " ".join(a.get("name", "") for a in (t.get("attachments") or [])),
                     ]
                 ).lower()
                 if q not in hay:
                     continue
-            filtered.append(serialize_task(t, base_prefix=prefix, include_images=include_images))
+            filtered.append(
+                serialize_task(
+                    t,
+                    base_prefix=prefix,
+                    include_images=include_images,
+                    include_attachments=include_attachments,
+                    store=store,
+                )
+            )
 
         return web.json_response({"version": data["version"], "count": len(filtered), "tasks": filtered})
 
     async def get_task_handler(request: web.Request) -> web.Response:
         task_id = request.match_info["task_id"]
         include_images = request.query.get("include_images", "0") in ("1", "true", "yes")
+        include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
         data = store.read_data()
         task = next((t for t in data["tasks"] if t["id"] == task_id), None)
         if not task:
@@ -692,7 +1163,13 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "version": data["version"],
-                "task": serialize_task(task, base_prefix=prefix, include_images=include_images),
+                "task": serialize_task(
+                    task,
+                    base_prefix=prefix,
+                    include_images=include_images,
+                    include_attachments=include_attachments,
+                    store=store,
+                ),
                 "logs": task_logs,
             }
         )
@@ -720,6 +1197,159 @@ def register_team_todo_routes(
             return web.json_response({"error": "图片解码失败"}, status=422)
         return web.Response(body=raw, content_type=mime, headers={"Cache-Control": "public, max-age=300"})
 
+    async def upload_attachments_handler(request: web.Request) -> web.Response:
+        auth_err = _check_api_token(request)
+        if auth_err:
+            return auth_err
+        ctype = (request.content_type or "").lower()
+        if "multipart/form-data" not in ctype:
+            return web.json_response({"error": "请使用 multipart/form-data 上传文件"}, status=400)
+        try:
+            reader = await request.multipart()
+        except Exception as exc:
+            return web.json_response({"error": f"解析上传数据失败: {exc}"}, status=400)
+
+        uploaded: List[Dict[str, Any]] = []
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.filename is None and part.name not in ("file", "files", "attachment", "attachments"):
+                await part.read(decode=False)
+                continue
+            if len(uploaded) >= MAX_ATTACHMENTS_PER_TASK:
+                return web.json_response(
+                    {"error": f"单次最多上传 {MAX_ATTACHMENTS_PER_TASK} 个附件"},
+                    status=400,
+                )
+            filename = _sanitize_filename(part.filename or "attachment.bin")
+            mime_type = str(part.headers.get("Content-Type") or "")
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = await part.read_chunk(size=65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_BYTES:
+                    return web.json_response(
+                        {"error": f"文件「{filename}」超过大小上限（{MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB）"},
+                        status=400,
+                    )
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+            saved = store.save_attachment_bytes(filename, raw_bytes, mime_type=mime_type)
+            uploaded.append(
+                {
+                    "id": saved["id"],
+                    "name": saved["name"],
+                    "mimeType": saved["mimeType"],
+                    "size": saved["size"],
+                    "ext": saved["ext"],
+                    "isText": saved["isText"],
+                    "uploadedAt": saved["uploadedAt"],
+                }
+            )
+        if not uploaded:
+            return web.json_response({"error": "未检测到有效上传文件"}, status=400)
+        return web.json_response({"attachments": uploaded}, status=201)
+
+    async def list_task_attachments_handler(request: web.Request) -> web.Response:
+        task_id = request.match_info["task_id"]
+        include_content = request.query.get("include_content", "0") in ("1", "true", "yes") or request.query.get(
+            "include_attachments", "0"
+        ) in ("1", "true", "yes")
+        data = store.read_data()
+        task = next((t for t in data["tasks"] if t["id"] == task_id), None)
+        if not task:
+            return web.json_response({"error": "任务不存在"}, status=404)
+        atts = [
+            serialize_attachment(
+                task_id,
+                att,
+                base_prefix=prefix,
+                store=store,
+                include_content=include_content,
+            )
+            for att in (task.get("attachments") or [])
+        ]
+        return web.json_response({"taskId": task_id, "count": len(atts), "attachments": atts})
+
+    async def get_task_attachment_handler(request: web.Request) -> web.Response:
+        task_id = request.match_info["task_id"]
+        att_ref = request.match_info["att_ref"]
+        data = store.read_data()
+        task = next((t for t in data["tasks"] if t["id"] == task_id), None)
+        if not task:
+            return web.json_response({"error": "任务不存在"}, status=404)
+        atts = task.get("attachments") or []
+        att = next((a for a in atts if a.get("id") == att_ref), None)
+        if att is None and att_ref.isdigit():
+            idx = int(att_ref)
+            if 0 <= idx < len(atts):
+                att = atts[idx]
+        if att is None:
+            att = next((a for a in atts if a.get("name") == att_ref), None)
+        if not att:
+            return web.json_response({"error": "附件不存在"}, status=404)
+        file_path = store.get_attachment_path(att)
+        if not file_path:
+            return web.json_response({"error": "附件文件已丢失"}, status=404)
+
+        raw = file_path.read_bytes()
+        mime = str(att.get("mimeType") or "application/octet-stream")
+        as_format = (request.query.get("as") or request.query.get("format") or "").strip().lower()
+        if as_format == "json":
+            payload = serialize_attachment(task_id, att, base_prefix=prefix)
+            if len(raw) > MAX_JSON_ATTACHMENT_BYTES:
+                payload["contentOmittedReason"] = f"too_large_gt_{MAX_JSON_ATTACHMENT_BYTES}"
+            else:
+                decoded_text: Optional[str] = None
+                if att.get("isText") or mime.startswith("text/") or mime in (
+                    "application/json",
+                    "application/xml",
+                    "application/javascript",
+                ):
+                    try:
+                        decoded_text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        decoded_text = None
+                elif b"\x00" not in raw:
+                    try:
+                        decoded_text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        decoded_text = None
+                if decoded_text is not None:
+                    payload["encoding"] = "utf-8"
+                    payload["content"] = decoded_text
+                else:
+                    payload["encoding"] = "base64"
+                    payload["contentBase64"] = base64.b64encode(raw).decode("ascii")
+            return web.json_response(payload)
+
+        is_download = request.query.get("download", "0") in ("1", "true", "yes")
+        disp_type = "attachment" if is_download else "inline"
+        ascii_name = re.sub(r"[^a-zA-Z0-9._-]", "_", att["name"]) or "attachment"
+        encoded_name = quote(att["name"], safe="")
+        headers: Dict[str, str] = {
+            "Content-Disposition": f"{disp_type}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "public, max-age=300",
+        }
+        ext_l = str(att.get("ext") or "").lower()
+        if not is_download and (ext_l in (".html", ".htm", ".svg") or mime in ("text/html", "image/svg+xml")):
+            headers["Content-Security-Policy"] = "sandbox"
+
+        charset: Optional[str] = None
+        if att.get("isText") or mime.startswith("text/") or mime in ("application/json", "application/xml", "application/javascript"):
+            try:
+                raw.decode("utf-8")
+                charset = "utf-8"
+            except UnicodeDecodeError:
+                charset = None
+
+        return web.Response(body=raw, content_type=mime, charset=charset, headers=headers)
+
     async def create_task_handler(request: web.Request) -> web.Response:
         auth_err = _check_api_token(request)
         if auth_err:
@@ -729,6 +1359,10 @@ def register_team_todo_routes(
         raw_desc = str(body.get("description") or "").strip()
         raw_note = str(body.get("note") or body.get("moduleTag") or "").strip()
         images = _sanitize_images(body.get("images"))
+        try:
+            attachments = store.resolve_task_attachments(body.get("attachments"))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
 
         title = raw_title
         if not title:
@@ -736,8 +1370,14 @@ def register_team_todo_routes(
                 title = raw_note
             elif images:
                 title = f"截图待办 ({len(images)}张)"
+            elif attachments:
+                title = (
+                    f"附件待办：{attachments[0]['name']}"
+                    if len(attachments) == 1
+                    else f"附件待办 ({len(attachments)}个文件)"
+                )
             else:
-                return web.json_response({"error": "请输入文字、备注或粘贴一张图片"}, status=400)
+                return web.json_response({"error": "请输入文字、备注、图片或上传附件"}, status=400)
 
         actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
         actor_type = _infer_actor_type(actor, body.get("actorType"))
@@ -750,7 +1390,9 @@ def register_team_todo_routes(
                 "moduleTag": raw_note,
                 "tags": body.get("tags"),
                 "priority": body.get("priority") if body.get("priority") in VALID_PRIORITIES else "medium",
+                "type": body.get("type") if body.get("type") in VALID_TASK_TYPES else "task",
                 "images": images,
+                "attachments": attachments,
                 "status": "unclaimed",
                 "assignee": None,
                 "assigneeType": None,
@@ -769,8 +1411,10 @@ def register_team_todo_routes(
         async with store.lock:
             data = store.read_data()
             data["tasks"].insert(0, task)
+            type_part = "Bug" if task["type"] == "bug" else "任务"
             note_part = f" [备注: {task['moduleTag']}]" if task["moduleTag"] else ""
             img_part = f" [附 {len(images)} 张图片]" if images else ""
+            att_part = f" [附 {len(attachments)} 个文件]" if attachments else ""
             target_part = f" [指定 Agent: {task['targetAgent']}]" if task["targetAgent"] else ""
             data["logs"].insert(
                 0,
@@ -779,7 +1423,7 @@ def register_team_todo_routes(
                     actor_type=actor_type,
                     action="add",
                     task=task,
-                    details=f"新建任务{note_part}{img_part}{target_part}",
+                    details=f"新建{type_part}{note_part}{img_part}{att_part}{target_part}",
                 ),
             )
             data["version"] = int(data.get("version", 1)) + 1
@@ -899,9 +1543,16 @@ def register_team_todo_routes(
             store.write_data(data)
 
         await store.broadcast(data, event_name="task.claimed", task=task)
+        include_attachments = bool(body.get("includeAttachments", False))
         return web.json_response(
             {
-                "task": serialize_task(task, base_prefix=prefix, include_images=True),
+                "task": serialize_task(
+                    task,
+                    base_prefix=prefix,
+                    include_images=True,
+                    include_attachments=include_attachments,
+                    store=store,
+                ),
                 "state": store.serialize_state(data),
             }
         )
@@ -1304,6 +1955,10 @@ def register_team_todo_routes(
                 pmap = {"high": "高", "medium": "中", "low": "低"}
                 changes.append(f"优先级「{pmap[task['priority']]}」→「{pmap[body['priority']]}」")
                 task["priority"] = body["priority"]
+            if body.get("type") in VALID_TASK_TYPES and body["type"] != task.get("type", "task"):
+                tmap = TASK_TYPE_LABELS
+                changes.append(f"类型「{tmap[task.get('type', 'task')]}」→「{tmap[body['type']]}」")
+                task["type"] = body["type"]
             if "completionNote" in body:
                 next_note = str(body["completionNote"] or "").strip()
                 if next_note != task["completionNote"]:
@@ -1341,6 +1996,23 @@ def register_team_todo_routes(
                     changes.append(f"更新了附件图片（{prev_cnt} → {len(next_imgs)} 张）")
                     task["images"] = next_imgs
 
+            removed_storage_names: List[str] = []
+            if "attachments" in body:
+                prev_atts = list(task.get("attachments") or [])
+                try:
+                    next_atts = store.resolve_task_attachments(body["attachments"], existing_attachments=prev_atts)
+                except ValueError as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
+                prev_ids = [a.get("id") for a in prev_atts]
+                next_ids = [a.get("id") for a in next_atts]
+                if next_ids != prev_ids:
+                    changes.append(f"更新了文件附件（{len(prev_atts)} → {len(next_atts)} 个）")
+                    next_storage = {a.get("storageName") for a in next_atts}
+                    removed_storage_names = [
+                        a.get("storageName") for a in prev_atts if a.get("storageName") not in next_storage
+                    ]
+                    task["attachments"] = next_atts
+
             edit_note = str(body.get("editNote") or "").strip()
             if edit_note:
                 changes.append(f"修改记录：{edit_note}")
@@ -1360,6 +2032,8 @@ def register_team_todo_routes(
             )
             data["version"] = int(data.get("version", 1)) + 1
             store.write_data(data)
+            if removed_storage_names:
+                store.cleanup_unreferenced_attachments(data, removed_storage_names)
 
         await store.broadcast(data, event_name="task.updated", task=task)
         return web.json_response(
@@ -1401,6 +2075,11 @@ def register_team_todo_routes(
             )
             data["version"] = int(data.get("version", 1)) + 1
             store.write_data(data)
+            removed_storage = [
+                a.get("storageName") for a in (removed.get("attachments") or []) if isinstance(a, dict) and a.get("storageName")
+            ]
+            if removed_storage:
+                store.cleanup_unreferenced_attachments(data, removed_storage)
 
         await store.broadcast(data, event_name="task.deleted", task=removed)
         return web.json_response({"state": store.serialize_state(data)})
@@ -1454,6 +2133,7 @@ def register_team_todo_routes(
         agent_name = request.query.get("agent")
         tag_filter = request.query.get("tag")
         include_images = request.query.get("include_images", "0") in ("1", "true", "yes")
+        include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
         async with store.lock:
             data = store.read_data()
             released = store.release_expired_leases_in_data(data)
@@ -1475,7 +2155,13 @@ def register_team_todo_routes(
                 "available": True,
                 "version": data["version"],
                 "remainingCount": len(sorted_candidates),
-                "task": serialize_task(sorted_candidates[0], base_prefix=prefix, include_images=include_images),
+                "task": serialize_task(
+                    sorted_candidates[0],
+                    base_prefix=prefix,
+                    include_images=include_images,
+                    include_attachments=include_attachments,
+                    store=store,
+                ),
             }
         )
 
@@ -1489,6 +2175,7 @@ def register_team_todo_routes(
             return web.json_response({"error": "请提供 agent 名称（例如 claude-coder）"}, status=400)
         tag_filter = body.get("tag") or (",".join(body["tags"]) if isinstance(body.get("tags"), list) else None)
         include_images = bool(body.get("includeImages", False))
+        include_attachments = bool(body.get("includeAttachments", False))
         lease_seconds = body.get("leaseSeconds")
 
         claimed_task: Optional[Dict[str, Any]] = None
@@ -1523,7 +2210,13 @@ def register_team_todo_routes(
                 {
                     "claimed": True,
                     "version": data["version"],
-                    "task": serialize_task(claimed_task, base_prefix=prefix, include_images=include_images),
+                    "task": serialize_task(
+                        claimed_task,
+                        base_prefix=prefix,
+                        include_images=include_images,
+                        include_attachments=include_attachments,
+                        store=store,
+                    ),
                 }
             )
         if released:
@@ -1552,6 +2245,7 @@ def register_team_todo_routes(
     app.router.add_get(f"{prefix}/", serve_index)
     app.router.add_get(f"{prefix}/SKILL.md", serve_skill_md)
     app.router.add_get(f"{prefix}/llms.txt", agent_guide_handler)
+    app.router.add_get(f"{prefix}/todo_cli.py", serve_todo_cli)
 
     app.router.add_get(f"{prefix}/api/health", health_handler)
     app.router.add_get(f"{prefix}/api/events", sse_events_handler)
@@ -1559,6 +2253,9 @@ def register_team_todo_routes(
     app.router.add_get(f"{prefix}/api/tasks", list_tasks_handler)
     app.router.add_get(f"{prefix}/api/tasks/{{task_id}}", get_task_handler)
     app.router.add_get(f"{prefix}/api/tasks/{{task_id}}/images/{{index}}", get_task_image_handler)
+    app.router.add_get(f"{prefix}/api/tasks/{{task_id}}/attachments", list_task_attachments_handler)
+    app.router.add_get(f"{prefix}/api/tasks/{{task_id}}/attachments/{{att_ref}}", get_task_attachment_handler)
+    app.router.add_post(f"{prefix}/api/attachments", upload_attachments_handler)
     app.router.add_post(f"{prefix}/api/tasks", create_task_handler)
     app.router.add_post(f"{prefix}/api/tasks/{{task_id}}/claim", claim_task_handler)
     app.router.add_post(f"{prefix}/api/tasks/{{task_id}}/progress", progress_task_handler)
