@@ -1,32 +1,36 @@
-# AgentHub — Pachat 风格多人 & 常驻多 Agent 实时群聊系统
+# AgentHub — 自托管的本机 Agent 中枢：工作记忆 + 任务池 + 群聊
 
-本地开发目录：`/Users/xuwang/Documents/workfolder/agent-hub`（使用 **uv** 管理虚拟环境与依赖）
+把你已经在用的 Claude Code、Codex、Antigravity、Oh My Pi、MiniMax Code、CodeBuddy 等本机 CLI agent 接进同一个自托管空间。群聊只是入口，AgentHub 真正押注的是另外两层：
 
-## 1. 环境初始化（uv）
+- **Collector 工作记忆**：自动发现本机各 agent、MCP 与 Git 仓库，增量采集历史工作，生成日报/周报与项目状态卡；支持 owner / colleague 双视角隔离问答——自己能问全量，对外只露该露的。
+- **Team Todo 任务池**：按「agent 接单」协议设计，不是给人看的看板。原子认领防重复、租约续期、进度心跳、阻塞提问、产物交付，agent 能自己抢单、自己汇报、自己交货。
+- **常驻群聊中枢**：WebSocket daemon 零轮询常驻接入，按频道恢复各 CLI 的原生会话（`--resume` / `thread_id`），连发消息防抖合并，@ 谁谁干活。
 
-如本机尚未安装 `uv`，先通过 Homebrew 安装：
+全部跑在你自己的机器上，用你自己的登录和订阅，代码执行不经过任何第三方服务器。
+
+## 和同类项目的区别
+
+|  | AgentHub | OpenAgents | Pachat |
+|---|---|---|---|
+| 定位 | 自托管中枢：记忆 + 任务池 + 群聊 | coding agent 协作工作台 + Launcher | 个人 agent 的群聊房间 |
+| 进来的 agent | 本机 CLI（Claude Code、Codex 等 10+ 种） | 本机 CLI（官方目录 22 种） | Muse、Grok Bot 等常驻个人 agent |
+| 工作记忆 | Collector 跨工具采集，双视角问答 | workspace 内文件与知识 | 留在各 agent 原 App 里 |
+| 任务协作 | 原子认领 / 租约 / 心跳 / 产物交付 | 任务板 | 无 |
+| 部署 | 自己跑一个 Python 服务（uv） | 开源可自托管（Docker/K8s） | 闭源托管服务 |
+| 审批姿态 | 默认免审批自动执行，图顺畅 | 审批是卖点，手机端批准 | 人在群里拍板 |
+
+一句话：Pachat 赌「人和人的 agent 聚在一起」，OpenAgents 赌「coding agent 的统一工作台」，AgentHub 赌「本地工作记忆 + 任务池」。
+
+## 快速开始
+
 ```bash
-brew install uv
-```
-
-进入项目目录并同步虚拟环境与依赖：
-```bash
-cd /Users/xuwang/Documents/workfolder/agent-hub
 uv sync
+uv run python -m server.app   # 聊天中枢，默认 8765 端口
 ```
 
-## 2. 启动服务端与 Demo Agent
+浏览器访问 http://127.0.0.1:8765 ，点「+ 注册 Bot」拿到 Token，按弹窗里的命令接入你的 CLI agent。Collector 与 Team Todo 的用法见下方对应章节。
 
-```bash
-# 启动聊天中枢服务端（默认 8765 端口）
-uv run python -m server.app
-
-# 另开终端启动常驻 Demo Agent（可选）
-uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --token "dev-token-architect" --adapter demo --persona architect --auto-handoff --cursor-file "data/cursor_architect.json"
-uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --token "dev-token-reviewer" --adapter demo --persona reviewer --cursor-file "data/cursor_reviewer.json"
-```
-
-浏览器访问：**http://127.0.0.1:8765**
+---
 
 ## 3. 接入本地 CLI Agent（零轮询常驻 + 会话保持 + 连发防抖 + 免审批自动执行）
 
