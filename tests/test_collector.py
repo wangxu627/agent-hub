@@ -46,6 +46,7 @@ from daemon.collector.privacy import (
 from daemon.collector.scanner import Scanner
 from daemon.collector.state_store import CollectorStateStore
 from daemon.collector.summarizer import CollectorSummarizer
+from daemon.public_sandbox import PublicSandboxManager
 from daemon.work_ledger import load_recent_ledger_context
 
 
@@ -181,7 +182,7 @@ def test_privacy_guards_self_exclusion_and_timestamp_parsing(tmp_path: Path) -> 
 
     assert classify_initial_visibility(cwd=r"C:\app\.env.local", user_text="edit") == "private"
     assert classify_initial_visibility(cwd=r"C:\app\repo", user_text="查看今年绩效与薪资") == "private"
-    assert classify_initial_visibility(cwd=r"C:\app\repo", user_text="重构 collector 模块") == "public"
+    assert classify_initial_visibility(cwd=r"C:\app\repo", user_text="重构 collector 模块") == "private"
 
     fake_sk = "sk-" + "abcdefghijklmnop123456"
     fake_jwt = "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
@@ -517,7 +518,7 @@ def test_cli_runner_summarizer_and_scope_isolation(tmp_path: Path) -> None:
         ]
     )
 
-    cfg = CollectorConfig(data_dir=str(tmp_path / "mem"), owner_name="王翔")
+    cfg = CollectorConfig(data_dir=str(tmp_path / "mem"), owner_name="王翔", public_sandbox_dir=str(tmp_path / "public_sandbox"))
 
     class _FakeRunner(LocalCLIRunner):
         def __init__(self) -> None:
@@ -563,9 +564,28 @@ def test_cli_runner_summarizer_and_scope_isolation(tmp_path: Path) -> None:
     assert (store.daily_dir / f"{today}.md").is_file()
     assert (store.projects_dir / "AgentHub.md").is_file()
 
-    # Colleague Q&A must NEVER see private events/cards/digests
+    # Colleague Q&A must NEVER see L0/L1/L2 or private memory before owner confirmation
+    ans_col = summarizer.answer_question("我最近绩效和 AgentHub 做了什么？", scope="colleague", use_llm=False)
+    assert "AgentHub" not in ans_col
+    assert "年终绩效" not in ans_col
+    assert "个人理财" not in ans_col
+    assert "尚无本人确认发布的公开资料" in ans_col
+
+    # Drafts stay invisible to colleagues; only owner-confirmed published content is readable
+    sandbox = PublicSandboxManager(cfg.public_sandbox_dir)
+    sandbox.create_draft_from_markdown(
+        "2026-12-28.md", "### AgentHub\n- 完成 7 家本地 Agent 采集器接入与增量测试。"
+    )
+    sandbox.create_draft_from_markdown("secret-draft.md", "DRAFT_ONLY 未确认内容")
+    ans_col_draft = summarizer.answer_question("我最近绩效和 AgentHub 做了什么？", scope="colleague", use_llm=False)
+    assert "尚无本人确认发布的公开资料" in ans_col_draft
+    assert "DRAFT_ONLY" not in ans_col_draft
+
+    sandbox.publish("2026-12-28.md")
     ans_col = summarizer.answer_question("我最近绩效和 AgentHub 做了什么？", scope="colleague", use_llm=False)
     assert "AgentHub" in ans_col
+    assert "7 家本地 Agent" in ans_col
+    assert "DRAFT_ONLY" not in ans_col
     assert "年终绩效" not in ans_col
     assert "个人理财" not in ans_col
 
@@ -584,7 +604,10 @@ def test_cli_runner_summarizer_and_scope_isolation(tmp_path: Path) -> None:
 
 
 def test_agenthub_work_ledger_and_cli_adapter_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     col_dir = tmp_path / "collector_data"
+    sandbox_dir = tmp_path / ".agenthub" / "public_sandbox"
     store = CollectorStateStore(col_dir)
     today = _today_str()
     now = time.time()
@@ -619,6 +642,7 @@ def test_agenthub_work_ledger_and_cli_adapter_integration(tmp_path: Path, monkey
         ]
     )
 
+    # Before owner confirmation, colleague scope reads NOTHING from collector_dir/ledger_dir
     colleague_ctx = load_recent_ledger_context(
         ledger_dir=None,
         lookback_days=2,
@@ -626,10 +650,57 @@ def test_agenthub_work_ledger_and_cli_adapter_integration(tmp_path: Path, monkey
         scope="colleague",
         query="OrderService",
         collector_dir=str(col_dir),
+        public_sandbox_dir=str(sandbox_dir),
+    )
+    assert colleague_ctx == ""
+
+    sandbox = PublicSandboxManager(sandbox_dir)
+    sandbox.create_draft_from_markdown(
+        "order-progress.md",
+        "### OrderService\n- 完成网关重试退避逻辑，修复超时重试。",
+    )
+    sandbox.create_draft_from_markdown("draft-secret.md", "DRAFT_ONLY_SHOULD_NOT_LEAK")
+    # Draft still not visible until explicit owner confirmation
+    assert (
+        load_recent_ledger_context(
+            ledger_dir=None,
+            lookback_days=2,
+            max_chars=4000,
+            scope="colleague",
+            query="OrderService",
+            collector_dir=str(col_dir),
+            public_sandbox_dir=str(sandbox_dir),
+        )
+        == ""
+    )
+
+    sandbox.publish("order-progress.md")
+    colleague_ctx = load_recent_ledger_context(
+        ledger_dir=None,
+        lookback_days=2,
+        max_chars=4000,
+        scope="colleague",
+        query="OrderService",
+        collector_dir=str(col_dir),
+        public_sandbox_dir=str(sandbox_dir),
     )
     assert "OrderService" in colleague_ctx
     assert ("sk-" + "secretsecretsecret") not in colleague_ctx
     assert "私人面经复盘" not in colleague_ctx
+    assert "DRAFT_ONLY_SHOULD_NOT_LEAK" not in colleague_ctx
+
+    # Unknown scope fails closed to colleague/public sandbox (never reads private store)
+    fail_closed_ctx = load_recent_ledger_context(
+        ledger_dir=None,
+        lookback_days=2,
+        max_chars=4000,
+        scope="something-unknown",
+        query="私人",
+        collector_dir=str(col_dir),
+        public_sandbox_dir=str(sandbox_dir),
+    )
+    assert "私人面经复盘" not in fail_closed_ctx
+    assert "OrderService" in fail_closed_ctx
 
     owner_ctx = load_recent_ledger_context(
         ledger_dir=None,

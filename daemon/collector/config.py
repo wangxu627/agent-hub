@@ -14,6 +14,8 @@ from .scanner import Scanner
 DEFAULT_CLI_TOOL = "omp"
 DEFAULT_CLI_MODEL = "dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017"
 DEFAULT_CONFIG_PATH = DEFAULT_COLLECTOR_DIR / "collector.yaml"
+DEFAULT_PRIVACY_FILE = "~/.agenthub/privacy.yaml"
+DEFAULT_PUBLIC_SANDBOX_DIR = "~/.agenthub/public_sandbox"
 
 
 @dataclass
@@ -51,6 +53,8 @@ class CollectorConfig:
     role: str = "工程师"
     reporting_style: str = "简洁、条理清晰、按项目分点汇总进展、关键结论与下一步"
     denied_path_patterns: List[str] = field(default_factory=lambda: list(DEFAULT_DENIED_PATH_PATTERNS))
+    privacy_file: str = DEFAULT_PRIVACY_FILE
+    public_sandbox_dir: str = DEFAULT_PUBLIC_SANDBOX_DIR
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -83,7 +87,9 @@ class CollectorConfig:
             },
             "privacy": {
                 "denied_path_patterns": self.denied_path_patterns,
+                "privacy_file": self.privacy_file,
             },
+            "public_sandbox_dir": self.public_sandbox_dir,
         }
 
     @classmethod
@@ -119,6 +125,16 @@ class CollectorConfig:
             denied_path_patterns=[
                 str(x) for x in (priv.get("denied_path_patterns") or DEFAULT_DENIED_PATH_PATTERNS)
             ],
+            privacy_file=str(
+                priv.get("privacy_file")
+                or raw.get("privacy_file")
+                or DEFAULT_PRIVACY_FILE
+            ),
+            public_sandbox_dir=str(
+                priv.get("public_sandbox_dir")
+                or raw.get("public_sandbox_dir")
+                or DEFAULT_PUBLIC_SANDBOX_DIR
+            ),
         )
 
 

@@ -15,6 +15,16 @@ from .models import ActivityEvent, DigestReport, ProjectCard
 from .privacy import INTERNAL_SENTINEL, redact_sensitive_text
 from .state_store import CollectorStateStore
 
+COLLEAGUE_EMPTY_SANDBOX_ANSWER = (
+    "当前公开沙盒（~/.agenthub/public_sandbox/published/）尚无本人确认发布的公开资料，"
+    "同事视角无法读取任何本地未确认记录。"
+)
+
+
+def is_colleague_scope(scope: Optional[str]) -> bool:
+    """Fail-closed scope normalization: only explicit owner scopes get private access."""
+    return scope not in ("owner", "owner_private")
+
 
 def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
     if not text:
@@ -110,9 +120,9 @@ class CollectorSummarizer:
                         latest_decisions=redact_sensitive_text(str(raw_card.get("latest_decisions") or "")),
                         blockers=redact_sensitive_text(str(raw_card.get("blockers") or "")),
                         recent_artifacts=redact_sensitive_text(str(raw_card.get("recent_artifacts") or "")),
-                        visibility=str(raw_card.get("visibility") or "public")
-                        if str(raw_card.get("visibility") or "public") in ("public", "private")
-                        else "public",
+                        visibility=str(raw_card.get("visibility") or "private")
+                        if str(raw_card.get("visibility") or "private") in ("public", "private")
+                        else "private",
                         last_event_at=last_ev_ts,
                         updated_at=time.time(),
                     )
@@ -263,7 +273,7 @@ class CollectorSummarizer:
                     latest_decisions="（由离线本地摘要生成）",
                     blockers="无",
                     recent_artifacts="；".join(commits[:5])[:300],
-                    visibility="public",
+                    visibility="private",
                     last_event_at=max(i.occurred_at for i in items),
                     updated_at=time.time(),
                 )
@@ -286,14 +296,24 @@ class CollectorSummarizer:
         days: int = 7,
         max_chars: int = 7000,
     ) -> Tuple[str, List[str]]:
-        """Assemble grounded L2 cards + L1 digest + L0 search hits for answering questions."""
-        vis_filter = "public" if scope == "colleague" else None
-        cards = self.store.list_project_cards(visibility=vis_filter, limit=15)
+        """Assemble grounded context for Q&A with strict colleague/owner isolation.
+
+        Colleague scope NEVER touches L0 events, L1 digests, or L2 cards; it only
+        reads owner-confirmed content from <public_sandbox_dir>/published/.
+        """
+        if is_colleague_scope(scope):
+            from ..public_sandbox import read_published_sandbox_context
+
+            sandbox_dir = getattr(self.config, "public_sandbox_dir", "~/.agenthub/public_sandbox")
+            published = read_published_sandbox_context(sandbox_dir, max_chars=max_chars)
+            return published, []
+
+        cards = self.store.list_project_cards(visibility=None, limit=15)
         dailies = self.store.list_digests(period_type="daily", limit=min(5, max(1, days)))
         hits = (
-            self.store.search_events(question, visibility=vis_filter, days=days, limit=20)
+            self.store.search_events(question, visibility=None, days=days, limit=20)
             if question.strip()
-            else self.store.query_events(start_ts=time.time() - days * 86400, visibility=vis_filter, limit=20)
+            else self.store.query_events(start_ts=time.time() - days * 86400, visibility=None, limit=20)
         )
 
         parts: List[str] = []
@@ -310,7 +330,7 @@ class CollectorSummarizer:
             parts.append("\n## 近期工作汇总 (L1)")
             for d in dailies[:3]:
                 body = d.public_markdown.strip()
-                if scope == "owner" and d.private_markdown.strip():
+                if d.private_markdown.strip():
                     body += f"\n[个人备忘]\n{d.private_markdown.strip()}"
                 if body:
                     parts.append(f"### {d.period_key}\n{body[:1400]}")
@@ -334,9 +354,13 @@ class CollectorSummarizer:
         use_llm: bool = True,
     ) -> str:
         """Answer a natural-language question over collected work memory with strict scope isolation."""
-        scope_norm = "colleague" if scope == "colleague" else "owner"
+        scope_norm = "colleague" if is_colleague_scope(scope) else "owner"
         context_text, matched_ids = self.build_context_bundle(question=question, scope=scope_norm, days=days)
         if not context_text:
+            if scope_norm == "colleague":
+                ans = COLLEAGUE_EMPTY_SANDBOX_ANSWER
+                self.store.log_qa(question, scope_norm, ans, [])
+                return ans
             ans = "目前记忆库中还没有采集到相关工作记录，请先运行一次采集（--once）。"
             self.store.log_qa(question, scope_norm, ans, [])
             return ans
@@ -347,7 +371,7 @@ class CollectorSummarizer:
             return ans
 
         boundary = (
-            "当前提问者是【同事/主管】（仅允许基于已脱敏的 public 记忆回答，严禁猜测或泄露任何私人与敏感信息）。"
+            "当前提问者是【同事/主管】：只能依据本人已确认发布的公开沙盒内容回答，严禁猜测或泄露任何私人与敏感信息。"
             if scope_norm == "colleague"
             else "当前提问者是【主人本人】（可综合全部已采集记录回答，协助复盘与汇报）。"
         )

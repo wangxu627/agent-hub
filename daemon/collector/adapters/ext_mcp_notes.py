@@ -21,7 +21,7 @@ def append_quick_note(
     store: CollectorStateStore,
     content: str,
     project_name: str = "随手记",
-    visibility: str = "public",
+    visibility: str = "private",
 ) -> ActivityEvent:
     """Persist a manual quick note (e.g., offline meeting/hallway alignment) into quick_notes.jsonl & memory.db."""
     now = time.time()
@@ -32,7 +32,7 @@ def append_quick_note(
         "note_id": note_id,
         "timestamp": now,
         "project_name": project_name.strip() or "随手记",
-        "visibility": visibility if visibility in ("public", "private") else "public",
+        "visibility": visibility if visibility in ("public", "private") else "private",
         "content": clean_text,
     }
     notes_jsonl = store.base_dir / "quick_notes.jsonl"
@@ -90,7 +90,7 @@ class QuickNoteCollector(BaseCollector):
                 continue
             nid = str(rec.get("note_id") or f"n_{int(ts)}_{idx}")
             proj = str(rec.get("project_name") or "随手记")
-            vis = str(rec.get("visibility") or "public")
+            vis = str(rec.get("visibility") or "private")
             events.append(
                 ActivityEvent(
                     event_id=f"quick_note:{nid}",
@@ -105,7 +105,7 @@ class QuickNoteCollector(BaseCollector):
                     summary=content,
                     details=content,
                     tool_actions=["manual:note"],
-                    visibility=vis if vis in ("public", "private") else "public",
+                    visibility=vis if vis in ("public", "private") else "private",
                     raw_ref=str(notes_jsonl),
                     created_at=time.time(),
                 )
@@ -171,7 +171,7 @@ class LocalFileWatchCollector(BaseCollector):
                         summary=redact_sensitive_text(f"更新文件：{f.name}（位于 {f.parent}）"),
                         details=redact_sensitive_text(f"Path: {fstr}\nSize: {st.st_size} bytes"),
                         tool_actions=[f"doc:{f.suffix.lower()}"],
-                        visibility="public",
+                        visibility="private",
                         raw_ref=fstr,
                         created_at=time.time(),
                     )
@@ -270,7 +270,7 @@ class McpCatalogCollector(BaseCollector):
                     summary=summary or title,
                     details=redact_sensitive_text(f"{summary}\n{url}".strip()),
                     tool_actions=[f"mcp:{m}" for m in self.mcp_names[:3]],
-                    visibility="public",
+                    visibility="private",
                     raw_ref=url,
                     created_at=now,
                 )
