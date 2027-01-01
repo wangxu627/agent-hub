@@ -20,3 +20,6 @@ agenthub-daemon = "daemon.agent_daemon:main"
 
 [tool.uv]
 package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

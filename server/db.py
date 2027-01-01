@@ -88,6 +88,7 @@ class Database:
                 mentions TEXT DEFAULT '',
                 reply_to INTEGER,
                 agent_hop INTEGER DEFAULT 0,
+                idempotency_key TEXT DEFAULT NULL,
                 created_at REAL NOT NULL,
                 UNIQUE(room_id, seq),
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
@@ -147,6 +148,7 @@ class Database:
             CREATE TABLE IF NOT EXISTS agent_summaries (
                 agent_id TEXT PRIMARY KEY,
                 summary TEXT DEFAULT '',
+                source TEXT DEFAULT '',
                 updated_at REAL NOT NULL,
                 FOREIGN KEY (agent_id) REFERENCES participants(id) ON DELETE CASCADE
             );
@@ -164,6 +166,19 @@ class Database:
             self.conn.execute("ALTER TABLE participants ADD COLUMN password_hash TEXT DEFAULT ''")
         if "is_admin" not in part_cols:
             self.conn.execute("ALTER TABLE participants ADD COLUMN is_admin INTEGER DEFAULT 0")
+        msg_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "idempotency_key" not in msg_cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN idempotency_key TEXT DEFAULT NULL")
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency
+            ON messages(sender_id, room_id, idempotency_key)
+            WHERE idempotency_key IS NOT NULL
+            """
+        )
+        summary_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(agent_summaries)").fetchall()}
+        if "source" not in summary_cols:
+            self.conn.execute("ALTER TABLE agent_summaries ADD COLUMN source TEXT DEFAULT ''")
         self.conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -279,6 +294,62 @@ class Database:
             item["member_ids"] = [m["participant_id"] for m in mrows]
             rooms.append(item)
         return rooms
+
+    def is_room_member(self, room_id: str, participant_id: str) -> bool:
+        if not room_id or not participant_id:
+            return False
+        row = self.conn.execute(
+            "SELECT 1 FROM room_members WHERE room_id = ? AND participant_id = ?",
+            (room_id, participant_id),
+        ).fetchone()
+        return row is not None
+
+    def list_rooms_for_participant(self, participant_id: str) -> List[Dict[str, Any]]:
+        if not participant_id:
+            return []
+        rows = self.conn.execute(
+            """
+            SELECT r.*,
+                   (SELECT COUNT(*) FROM messages m WHERE m.room_id = r.id) AS message_count,
+                   (SELECT MAX(seq) FROM messages m WHERE m.room_id = r.id) AS latest_seq
+            FROM rooms r
+            INNER JOIN room_members rm ON rm.room_id = r.id
+            WHERE rm.participant_id = ?
+            ORDER BY r.created_at ASC
+            """,
+            (participant_id,),
+        ).fetchall()
+        rooms = []
+        for row in rows:
+            item = dict(row)
+            mrows = self.conn.execute(
+                "SELECT participant_id FROM room_members WHERE room_id = ?", (item["id"],)
+            ).fetchall()
+            item["member_ids"] = [m["participant_id"] for m in mrows]
+            rooms.append(item)
+        return rooms
+
+    def get_room_audience(self, room_id: str, owner_id: str) -> Dict[str, Any]:
+        members = self.list_participants(room_id=room_id)
+        human_member_ids = [m["id"] for m in members if m.get("kind") == "human"]
+        clean_owner_id = (owner_id or "").strip()
+        if not members or not clean_owner_id:
+            has_non_owner = True
+        else:
+            has_non_owner = False
+            for m in members:
+                if m.get("kind") == "human" and m.get("id") != clean_owner_id:
+                    has_non_owner = True
+                    break
+                if m.get("kind") == "agent" and (m.get("owner_id") or "") != clean_owner_id:
+                    has_non_owner = True
+                    break
+        return {
+            "room_id": room_id,
+            "human_member_ids": human_member_ids,
+            "has_non_owner": has_non_owner,
+            "disclosure_scope": "colleague_public" if has_non_owner else "owner_private",
+        }
 
     def get_room(self, room_id: str) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
@@ -531,34 +602,60 @@ class Database:
         mentions: List[str],
         reply_to: Optional[int] = None,
         agent_hop: int = 0,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        clean_key = (idempotency_key or "").strip() or None
+        if clean_key is not None:
+            existing = self.conn.execute(
+                "SELECT * FROM messages WHERE sender_id = ? AND room_id = ? AND idempotency_key = ?",
+                (sender["id"], room_id, clean_key),
+            ).fetchone()
+            if existing is not None:
+                msg = self._row_to_message(existing)
+                msg["deduplicated"] = True
+                return msg
+
         now = time.time()
         row = self.conn.execute(
             "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE room_id = ?", (room_id,)
         ).fetchone()
         next_seq = int(row["max_seq"]) + 1
         mentions_str = ",".join(mentions)
-        cur = self.conn.execute(
-            """
-            INSERT INTO messages
-            (room_id, seq, sender_id, sender_handle, sender_name, sender_kind, content, mentions, reply_to, agent_hop, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                room_id,
-                next_seq,
-                sender["id"],
-                sender["handle"],
-                sender["display_name"],
-                sender["kind"],
-                content,
-                mentions_str,
-                reply_to,
-                agent_hop,
-                now,
-            ),
-        )
-        self.conn.commit()
+        try:
+            cur = self.conn.execute(
+                """
+                INSERT INTO messages
+                (room_id, seq, sender_id, sender_handle, sender_name, sender_kind, content, mentions, reply_to, agent_hop, idempotency_key, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    room_id,
+                    next_seq,
+                    sender["id"],
+                    sender["handle"],
+                    sender["display_name"],
+                    sender["kind"],
+                    content,
+                    mentions_str,
+                    reply_to,
+                    agent_hop,
+                    clean_key,
+                    now,
+                ),
+            )
+            self.conn.commit()
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            if clean_key is not None:
+                existing = self.conn.execute(
+                    "SELECT * FROM messages WHERE sender_id = ? AND room_id = ? AND idempotency_key = ?",
+                    (sender["id"], room_id, clean_key),
+                ).fetchone()
+                if existing is not None:
+                    msg = self._row_to_message(existing)
+                    msg["deduplicated"] = True
+                    return msg
+            raise
         return self._row_to_message(
             self.conn.execute("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)).fetchone()
         )
@@ -720,6 +817,12 @@ class Database:
         if not session_token:
             return
         self.conn.execute("DELETE FROM user_sessions WHERE session_token = ?", (session_token,))
+        self.conn.commit()
+
+    def delete_sessions_for_user(self, user_id: str) -> None:
+        if not user_id:
+            return
+        self.conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
         self.conn.commit()
 
     # ---------- Lightweight Tasks ----------
@@ -944,20 +1047,22 @@ class Database:
 
     # ---------- Agent Offline Summary Cache (Phase 3.3) ----------
 
-    def set_agent_summary(self, agent_id: str, summary: str) -> Dict[str, Any]:
+    def set_agent_summary(self, agent_id: str, summary: str, source: str = "") -> Dict[str, Any]:
         now = time.time()
+        clean_source = (source or "").strip()
         self.conn.execute(
             """
-            INSERT INTO agent_summaries (agent_id, summary, updated_at)
-            VALUES (?, ?, ?)
+            INSERT INTO agent_summaries (agent_id, summary, source, updated_at)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(agent_id) DO UPDATE SET
                 summary = excluded.summary,
+                source = excluded.source,
                 updated_at = excluded.updated_at
             """,
-            (agent_id, summary, now),
+            (agent_id, summary, clean_source, now),
         )
         self.conn.commit()
-        return {"agent_id": agent_id, "summary": summary, "updated_at": now}
+        return {"agent_id": agent_id, "summary": summary, "source": clean_source, "updated_at": now}
 
     def get_agent_summary(self, agent_id: str) -> Optional[Dict[str, Any]]:
         row = self.conn.execute(

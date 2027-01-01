@@ -10,12 +10,33 @@ import os
 import re
 import shutil
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 from aiohttp import web
+
+SESSION_COOKIE_NAME = "agenthub_session"
+
+
+@dataclass
+class TodoActor:
+    actor_id: str
+    actor_name: str
+    actor_handle: str
+    actor_type: str  # "human" | "agent"
+    is_admin: bool = False
+    owner_id: str = ""
+    session_token: str = ""
+    is_static_token: bool = False
+
+
+@dataclass
+class TodoSSEClient:
+    resp: web.StreamResponse
+    actor: TodoActor
 
 DATA_IMAGE_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 DATA_URL_RE = re.compile(r"^data:([^;,]+)?;base64,(.+)$", re.DOTALL)
@@ -350,12 +371,16 @@ def normalize_task(raw: Dict[str, Any]) -> Dict[str, Any]:
         "tags": _sanitize_tags(raw.get("tags"), fallback_note=module_tag),
         "priority": raw.get("priority") if raw.get("priority") in VALID_PRIORITIES else "medium",
         "type": raw.get("type") if raw.get("type") in VALID_TASK_TYPES else "task",
+        "roomId": str(raw.get("roomId") or raw.get("room_id") or "").strip(),
         "images": images,
         "attachments": _sanitize_attachments_meta(raw.get("attachments")),
         "status": raw.get("status") if raw.get("status") in ("unclaimed", "claimed", "completed") else "unclaimed",
         "assignee": assignee_str,
         "assigneeType": assignee_type,
+        "assigneeId": str(raw.get("assigneeId") or "").strip(),
+        "assigneeOwnerId": str(raw.get("assigneeOwnerId") or "").strip(),
         "createdBy": _sanitize_actor(raw.get("createdBy"), "WX"),
+        "createdById": str(raw.get("createdById") or "").strip(),
         "createdByType": raw.get("createdByType") if raw.get("createdByType") in ("human", "agent") else "human",
         "createdAt": str(raw.get("createdAt") or now),
         "updatedAt": str(raw.get("updatedAt") or now),
@@ -436,7 +461,7 @@ class TeamTodoStore:
         self.seed_file = Path(seed_file) if seed_file else None
         self.base_prefix = base_prefix.rstrip("/") or ""
         self.lock = asyncio.Lock()
-        self.sse_clients: Set[web.StreamResponse] = set()
+        self.sse_clients: List[TodoSSEClient] = []
         self._ensure_initialized()
 
     def save_attachment_bytes(self, filename: str, raw_bytes: bytes, mime_type: str = "") -> Dict[str, Any]:
@@ -670,6 +695,8 @@ class TeamTodoStore:
                 task["status"] = "unclaimed"
                 task["assignee"] = None
                 task["assigneeType"] = None
+                task["assigneeId"] = ""
+                task["assigneeOwnerId"] = ""
                 task["claimedAt"] = None
                 task["updatedAt"] = _iso_now()
                 run["status"] = "idle"
@@ -696,30 +723,55 @@ class TeamTodoStore:
         data: Dict[str, Any],
         event_name: Optional[str] = None,
         task: Optional[Dict[str, Any]] = None,
+        *,
+        can_access_room: Optional[Callable[[TodoActor, str], bool]] = None,
+        is_session_alive: Optional[Callable[[TodoActor], bool]] = None,
     ) -> None:
         if not self.sse_clients:
             return
-        sync_payload = f"event: sync\ndata: {json.dumps(self.serialize_state(data, include_images=True), ensure_ascii=False)}\n\n"
-        agent_payload = ""
-        if event_name:
-            light_event = {
-                "event": event_name,
-                "version": data.get("version", 1),
-                "timestamp": _iso_now(),
-                "task": serialize_task(task, base_prefix=self.base_prefix, include_images=False) if task else None,
-            }
-            agent_payload = f"event: task.event\ndata: {json.dumps(light_event, ensure_ascii=False)}\n\n"
 
-        dead: List[web.StreamResponse] = []
-        for resp in list(self.sse_clients):
+        dead: List[TodoSSEClient] = []
+        for client in list(self.sse_clients):
+            if is_session_alive is not None and not is_session_alive(client.actor):
+                dead.append(client)
+                continue
+            if can_access_room is not None:
+                visible_tasks = [
+                    t for t in data.get("tasks", []) if can_access_room(client.actor, str(t.get("roomId") or ""))
+                ]
+                hidden_ids = {
+                    t["id"]
+                    for t in data.get("tasks", [])
+                    if not can_access_room(client.actor, str(t.get("roomId") or ""))
+                }
+                visible_logs = [l for l in data.get("logs", []) if l.get("taskId") not in hidden_ids]
+                client_data = {"version": data.get("version", 1), "tasks": visible_tasks, "logs": visible_logs}
+            else:
+                client_data = data
+            sync_payload = (
+                f"event: sync\ndata: {json.dumps(self.serialize_state(client_data, include_images=True), ensure_ascii=False)}\n\n"
+            )
+            agent_payload = ""
+            if event_name:
+                if task is None or can_access_room is None or can_access_room(client.actor, str(task.get("roomId") or "")):
+                    light_event = {
+                        "event": event_name,
+                        "version": data.get("version", 1),
+                        "timestamp": _iso_now(),
+                        "task": serialize_task(task, base_prefix=self.base_prefix, include_images=False) if task else None,
+                    }
+                    agent_payload = f"event: task.event\ndata: {json.dumps(light_event, ensure_ascii=False)}\n\n"
             try:
-                await resp.write(sync_payload.encode("utf-8"))
+                await client.resp.write(sync_payload.encode("utf-8"))
                 if agent_payload:
-                    await resp.write(agent_payload.encode("utf-8"))
+                    await client.resp.write(agent_payload.encode("utf-8"))
             except Exception:
-                dead.append(resp)
-        for resp in dead:
-            self.sse_clients.discard(resp)
+                dead.append(client)
+        for client in dead:
+            try:
+                self.sse_clients.remove(client)
+            except ValueError:
+                pass
 
 
 def _task_matches_agent_filter(
@@ -727,6 +779,7 @@ def _task_matches_agent_filter(
     *,
     agent_name: Optional[str] = None,
     tag_filter: Optional[str] = None,
+    agent_aliases: Optional[List[str]] = None,
 ) -> bool:
     if task.get("status") != "unclaimed":
         return False
@@ -734,11 +787,14 @@ def _task_matches_agent_filter(
         return False
     target = (task.get("targetAgent") or "").strip().lower()
     if target:
-        if not agent_name:
-            return False
-        norm_agent = agent_name.strip().lower().lstrip("@")
+        names: List[str] = []
+        if agent_name:
+            names.append(agent_name)
+        if agent_aliases:
+            names.extend(agent_aliases)
+        norms = {name.strip().lower().lstrip("@") for name in names if name and str(name).strip()}
         norm_target = target.lstrip("@")
-        if norm_target not in ("any", "all", "*") and norm_target != norm_agent:
+        if norm_target not in ("any", "all", "*") and norm_target not in norms:
             return False
     if tag_filter:
         wanted = {x.strip().lower() for x in tag_filter.split(",") if x.strip()}
@@ -938,17 +994,196 @@ def register_team_todo_routes(
     store = TeamTodoStore(data_file=data_file, seed_file=seed_file if seed_file.is_file() else None, base_prefix=prefix)
     app["team_todo_store"] = store
 
-    def _check_api_token(request: web.Request) -> Optional[web.Response]:
-        required_token = (os.environ.get("TEAM_TODO_API_TOKEN") or "").strip()
-        if not required_token:
-            return None
+    def _bearer_token(request: web.Request) -> str:
         auth = request.headers.get("Authorization", "")
-        bearer = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
+        if auth.startswith("Bearer "):
+            return auth.removeprefix("Bearer ").strip()
+        return ""
+
+    def _trusted_delegate(actor: TodoActor) -> bool:
+        """Static API token or open (non-password) anonymous mode keeps the legacy body actor."""
+        return actor.is_static_token
+
+    def _authenticate_todo_actor(
+        request: web.Request,
+    ) -> Tuple[Optional[TodoActor], Optional[web.Response]]:
+        """Resolve the caller. Password mode rejects anything that is not a real credential."""
+        cookie = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+        bearer = _bearer_token(request)
         header_tok = request.headers.get("X-Todo-Token", "").strip()
         query_tok = request.query.get("token", "").strip()
-        if required_token in (bearer, header_tok, query_tok):
+        db = hub.db if hub is not None else None
+
+        if db is not None:
+            for tok in (cookie, bearer):
+                if not tok:
+                    continue
+                user = db.get_user_session(tok)
+                if user and user.get("kind") == "human":
+                    return (
+                        TodoActor(
+                            actor_id=user["id"],
+                            actor_name=user.get("display_name") or user.get("handle") or user["id"],
+                            actor_handle=user.get("handle") or "",
+                            actor_type="human",
+                            is_admin=bool(user.get("is_admin")),
+                            owner_id=user["id"],
+                            session_token=tok,
+                        ),
+                        None,
+                    )
+            for tok in (bearer, header_tok, query_tok):
+                if not tok:
+                    continue
+                agent = db.get_participant_by_token(tok)
+                if agent and agent.get("kind") == "agent":
+                    return (
+                        TodoActor(
+                            actor_id=agent["id"],
+                            actor_name=agent.get("display_name") or agent.get("handle") or agent["id"],
+                            actor_handle=agent.get("handle") or "",
+                            actor_type="agent",
+                            is_admin=False,
+                            owner_id=str(agent.get("owner_id") or ""),
+                            session_token=tok,
+                        ),
+                        None,
+                    )
+
+        required_token = (os.environ.get("TEAM_TODO_API_TOKEN") or "").strip()
+        if required_token and required_token in (bearer, header_tok, query_tok):
+            return (
+                TodoActor(
+                    actor_id="static-token",
+                    actor_name="",
+                    actor_handle="cli",
+                    actor_type="agent",
+                    is_static_token=True,
+                ),
+                None,
+            )
+
+        if app.get("auth_mode") == "password":
+            return None, web.json_response({"error": "未登录或会话已过期"}, status=401)
+        if required_token:
+            return None, web.json_response({"error": "Invalid or missing Team Todo API token"}, status=401)
+        return (
+            TodoActor(
+                actor_id="anonymous",
+                actor_name="",
+                actor_handle="",
+                actor_type="human",
+                is_static_token=True,
+            ),
+            None,
+        )
+
+    def _actor_label(actor: TodoActor, requested: Any, fallback: str = "") -> str:
+        if _trusted_delegate(actor):
+            return _sanitize_actor(requested, fallback or "WX")
+        return _sanitize_actor(actor.actor_name, fallback or actor.actor_handle or actor.actor_id or "WX")
+
+    def _can_access_room(actor: TodoActor, room_id: str) -> bool:
+        clean_room = (room_id or "").strip()
+        if not clean_room:
+            return True
+        if _trusted_delegate(actor) or hub is None:
+            return True
+        db = hub.db
+        if actor.actor_type == "human":
+            return db.is_room_member(clean_room, actor.actor_id)
+        if db.is_room_member(clean_room, actor.actor_id):
+            return True
+        if actor.owner_id and db.is_room_member(clean_room, actor.owner_id):
+            return True
+        return False
+
+    def _room_forbidden(actor: TodoActor, room_id: str) -> Optional[web.Response]:
+        if _can_access_room(actor, room_id):
             return None
-        return web.json_response({"error": "Invalid or missing Team Todo API token"}, status=401)
+        return web.json_response({"error": "无权访问该房间的任务或附件"}, status=403)
+
+    def _task_forbidden(actor: TodoActor, task: Dict[str, Any]) -> Optional[web.Response]:
+        return _room_forbidden(actor, str(task.get("roomId") or ""))
+
+    def _matches_target(task: Dict[str, Any], *names: str) -> bool:
+        target = str(task.get("targetAgent") or "").strip()
+        if not target or target.lower() in ("any", "all", "*"):
+            return True
+        low = target.lower()
+        return any((name or "").strip().lower() == low for name in names)
+
+    def _locked_by_other(actor: TodoActor, task: Dict[str, Any], requested_actor: str = "") -> bool:
+        if task.get("status") != "claimed":
+            return False
+        assignee = str(task.get("assignee") or "").strip()
+        assignee_id = str(task.get("assigneeId") or "").strip()
+        if _trusted_delegate(actor):
+            who = _sanitize_actor(requested_actor, "")
+            if not who:
+                return False
+            return who != assignee and who != assignee_id
+        if actor.is_admin:
+            return False
+        if assignee and assignee in {actor.actor_name, actor.actor_handle, actor.actor_id}:
+            return False
+        if assignee_id and assignee_id == actor.actor_id:
+            return False
+        return True
+
+    def _forbid_if_locked(
+        actor: TodoActor, task: Dict[str, Any], requested_actor: str = ""
+    ) -> Optional[web.Response]:
+        if _locked_by_other(actor, task, requested_actor):
+            return web.json_response({"error": "无权修改他人已认领的任务"}, status=403)
+        return None
+
+    def _session_alive(actor: TodoActor) -> bool:
+        if actor.is_static_token and actor.actor_id == "static-token":
+            return bool((os.environ.get("TEAM_TODO_API_TOKEN") or "").strip())
+        if actor.actor_id == "anonymous":
+            return app.get("auth_mode") != "password"
+        if hub is None:
+            return True
+        if actor.actor_type == "human":
+            if not actor.session_token:
+                return False
+            user = hub.db.get_user_session(actor.session_token)
+            return bool(user and user.get("id") == actor.actor_id)
+        agent = hub.db.get_participant_by_id(actor.actor_id)
+        return bool(agent and agent.get("kind") == "agent")
+
+    def _public_state(actor: TodoActor, data: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        return store.serialize_state(_visible_data(actor, data), **kwargs)
+
+    def _visible_data(actor: TodoActor, data: Dict[str, Any]) -> Dict[str, Any]:
+        tasks = [t for t in data.get("tasks", []) if _can_access_room(actor, str(t.get("roomId") or ""))]
+        visible_ids = {t.get("id") for t in tasks}
+        logs = []
+        for item in data.get("logs", []):
+            tid = item.get("taskId")
+            if tid and tid not in visible_ids:
+                hidden = next((t for t in data.get("tasks", []) if t.get("id") == tid), None)
+                if hidden is not None:
+                    continue
+            logs.append(item)
+        return {"version": data.get("version", 1), "tasks": tasks, "logs": logs}
+
+    async def _filtered_broadcast(
+        data: Dict[str, Any],
+        event_name: Optional[str] = None,
+        task: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        await TeamTodoStore.broadcast(
+            store,
+            data,
+            event_name=event_name,
+            task=task,
+            can_access_room=_can_access_room,
+            is_session_alive=_session_alive,
+        )
+
+    store.broadcast = _filtered_broadcast  # type: ignore[method-assign]
 
     async def _parse_body(request: web.Request) -> Dict[str, Any]:
         raw = await request.read()
@@ -967,13 +1202,16 @@ def register_team_todo_routes(
     def _base_url(request: web.Request) -> str:
         return f"{request.scheme}://{request.host}"
 
-    async def _maybe_notify_hub(room_id: Optional[str], text: str) -> None:
-        if not hub or not room_id:
+    async def _maybe_notify_hub(room_id: Optional[str], text: str, actor: Optional[TodoActor] = None) -> None:
+        if not hub or not room_id or actor is None or _trusted_delegate(actor):
+            return
+        if not _can_access_room(actor, str(room_id)):
             return
         try:
-            sender = hub.db.get_participant_by_id("user-owner")
-            if sender:
-                await hub.publish_message(room_id=room_id, sender=sender, content=text)
+            sender = hub.db.get_participant_by_id(actor.actor_id)
+            if not sender or not hub.db.is_room_member(str(room_id), sender["id"]):
+                return
+            await hub.publish_message(room_id=str(room_id), sender=sender, content=text)
         except Exception:
             pass
 
@@ -1055,6 +1293,9 @@ def register_team_todo_routes(
         )
 
     async def sse_events_handler(request: web.Request) -> web.StreamResponse:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         resp = web.StreamResponse(
             status=200,
             reason="OK",
@@ -1066,28 +1307,49 @@ def register_team_todo_routes(
         )
         await resp.prepare(request)
         data = store.read_data()
-        initial = f"event: sync\ndata: {json.dumps(store.serialize_state(data, include_images=True), ensure_ascii=False)}\n\n"
+        initial = (
+            "event: sync\ndata: "
+            + json.dumps(_public_state(auth_actor, data, include_images=True), ensure_ascii=False)
+            + "\n\n"
+        )
         await resp.write(initial.encode("utf-8"))
-        store.sse_clients.add(resp)
+        client = TodoSSEClient(resp=resp, actor=auth_actor)
+        store.sse_clients.append(client)
         try:
             while True:
                 await asyncio.sleep(25)
+                if not _session_alive(auth_actor):
+                    break
                 await resp.write(b": keepalive\n\n")
         except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
             pass
         finally:
-            store.sse_clients.discard(resp)
+            try:
+                store.sse_clients.remove(client)
+            except ValueError:
+                pass
         return resp
 
     async def get_state_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         include_images = request.query.get("include_images", "1") not in ("0", "false", "no")
         include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
         data = store.read_data()
         return web.json_response(
-            store.serialize_state(data, include_images=include_images, include_attachments=include_attachments)
+            _public_state(
+                auth_actor,
+                data,
+                include_images=include_images,
+                include_attachments=include_attachments,
+            )
         )
 
     async def list_tasks_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         include_images = request.query.get("include_images", "0") in ("1", "true", "yes")
         include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
         status = (request.query.get("status") or "").strip()
@@ -1103,6 +1365,8 @@ def register_team_todo_routes(
         tasks = data["tasks"]
         filtered: List[Dict[str, Any]] = []
         for t in tasks:
+            if not _can_access_room(auth_actor, str(t.get("roomId") or "")):
+                continue
             if status and t.get("status") != status:
                 continue
             if assignee and (t.get("assignee") or "").lower() != assignee.lower():
@@ -1152,6 +1416,9 @@ def register_team_todo_routes(
         return web.json_response({"version": data["version"], "count": len(filtered), "tasks": filtered})
 
     async def get_task_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         include_images = request.query.get("include_images", "0") in ("1", "true", "yes")
         include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
@@ -1159,6 +1426,9 @@ def register_team_todo_routes(
         task = next((t for t in data["tasks"] if t["id"] == task_id), None)
         if not task:
             return web.json_response({"error": "任务不存在"}, status=404)
+        denied = _task_forbidden(auth_actor, task)
+        if denied:
+            return denied
         task_logs = [l for l in data["logs"] if l.get("taskId") == task_id]
         return web.json_response(
             {
@@ -1175,6 +1445,9 @@ def register_team_todo_routes(
         )
 
     async def get_task_image_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         try:
             idx = int(request.match_info["index"])
@@ -1184,6 +1457,9 @@ def register_team_todo_routes(
         task = next((t for t in data["tasks"] if t["id"] == task_id), None)
         if not task:
             return web.json_response({"error": "任务不存在"}, status=404)
+        denied = _task_forbidden(auth_actor, task)
+        if denied:
+            return denied
         imgs = task.get("images") or []
         if idx < 0 or idx >= len(imgs):
             return web.json_response({"error": "图片不存在"}, status=404)
@@ -1198,9 +1474,9 @@ def register_team_todo_routes(
         return web.Response(body=raw, content_type=mime, headers={"Cache-Control": "public, max-age=300"})
 
     async def upload_attachments_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         ctype = (request.content_type or "").lower()
         if "multipart/form-data" not in ctype:
             return web.json_response({"error": "请使用 multipart/form-data 上传文件"}, status=400)
@@ -1255,6 +1531,9 @@ def register_team_todo_routes(
         return web.json_response({"attachments": uploaded}, status=201)
 
     async def list_task_attachments_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         include_content = request.query.get("include_content", "0") in ("1", "true", "yes") or request.query.get(
             "include_attachments", "0"
@@ -1263,6 +1542,9 @@ def register_team_todo_routes(
         task = next((t for t in data["tasks"] if t["id"] == task_id), None)
         if not task:
             return web.json_response({"error": "任务不存在"}, status=404)
+        denied = _task_forbidden(auth_actor, task)
+        if denied:
+            return denied
         atts = [
             serialize_attachment(
                 task_id,
@@ -1276,12 +1558,18 @@ def register_team_todo_routes(
         return web.json_response({"taskId": task_id, "count": len(atts), "attachments": atts})
 
     async def get_task_attachment_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         att_ref = request.match_info["att_ref"]
         data = store.read_data()
         task = next((t for t in data["tasks"] if t["id"] == task_id), None)
         if not task:
             return web.json_response({"error": "任务不存在"}, status=404)
+        denied = _task_forbidden(auth_actor, task)
+        if denied:
+            return denied
         atts = task.get("attachments") or []
         att = next((a for a in atts if a.get("id") == att_ref), None)
         if att is None and att_ref.isdigit():
@@ -1351,9 +1639,9 @@ def register_team_todo_routes(
         return web.Response(body=raw, content_type=mime, charset=charset, headers=headers)
 
     async def create_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         body = await _parse_body(request)
         raw_title = str(body.get("title") or "").strip()
         raw_desc = str(body.get("description") or "").strip()
@@ -1379,8 +1667,17 @@ def register_team_todo_routes(
             else:
                 return web.json_response({"error": "请输入文字、备注、图片或上传附件"}, status=400)
 
-        actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        room_id = str(body.get("roomId") or body.get("room_id") or "").strip()
+        denied = _room_forbidden(auth_actor, room_id)
+        if denied:
+            return denied
+        actor = _actor_label(auth_actor, body.get("actor") or body.get("author"), "WX")
+        if _trusted_delegate(auth_actor):
+            actor_type = _infer_actor_type(actor, body.get("actorType"))
+            created_by_id = ""
+        else:
+            actor_type = auth_actor.actor_type if auth_actor.actor_type in ("human", "agent") else "human"
+            created_by_id = auth_actor.actor_id
         now = _iso_now()
         task = normalize_task(
             {
@@ -1391,12 +1688,14 @@ def register_team_todo_routes(
                 "tags": body.get("tags"),
                 "priority": body.get("priority") if body.get("priority") in VALID_PRIORITIES else "medium",
                 "type": body.get("type") if body.get("type") in VALID_TASK_TYPES else "task",
+                "roomId": room_id,
                 "images": images,
                 "attachments": attachments,
                 "status": "unclaimed",
                 "assignee": None,
                 "assigneeType": None,
                 "createdBy": actor,
+                "createdById": created_by_id,
                 "createdByType": actor_type,
                 "createdAt": now,
                 "updatedAt": now,
@@ -1433,7 +1732,7 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data, include_images=True),
+                "state": _public_state(auth_actor, data, include_images=True),
             },
             status=201,
         )
@@ -1448,12 +1747,16 @@ def register_team_todo_routes(
         actor_type: str,
         lease_seconds: Optional[int] = None,
         agent_meta: Optional[Dict[str, Any]] = None,
+        assignee_id: str = "",
+        assignee_owner_id: str = "",
     ) -> None:
         now_dt = _utc_now()
         now = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         task["status"] = "claimed"
         task["assignee"] = assignee
         task["assigneeType"] = assignee_type
+        task["assigneeId"] = assignee_id or ""
+        task["assigneeOwnerId"] = assignee_owner_id or ""
         task["claimedAt"] = now
         task["updatedAt"] = now
 
@@ -1489,18 +1792,42 @@ def register_team_todo_routes(
         data["version"] = int(data.get("version", 1)) + 1
 
     async def claim_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        raw_assignee = body.get("assignee") or body.get("agent")
-        assignee = _sanitize_actor(raw_assignee, "")
-        if not assignee:
-            return web.json_response({"error": "请提供认领人 assignee（如 WX、Amoe 或 Agent 名称）"}, status=400)
-        assignee_type = _infer_actor_type(assignee, body.get("assigneeType") or body.get("actorType"))
-        actor = _sanitize_actor(body.get("actor"), assignee)
-        actor_type = _infer_actor_type(actor, body.get("actorType") or assignee_type)
+        raw_assignee = body.get("assignee") or body.get("agent") or body.get("actor")
+        if _trusted_delegate(auth_actor):
+            assignee = _sanitize_actor(raw_assignee, "")
+            if not assignee:
+                return web.json_response({"error": "请提供认领人 assignee（如 WX、Amoe 或 Agent 名称）"}, status=400)
+            assignee_type = _infer_actor_type(assignee, body.get("assigneeType") or body.get("actorType"))
+            assignee_id = ""
+            assignee_owner_id = ""
+            actor = _actor_label(auth_actor, body.get("actor"), assignee)
+            actor_type = _infer_actor_type(actor, body.get("actorType") or assignee_type)
+        elif auth_actor.actor_type == "agent":
+            assignee = auth_actor.actor_name
+            assignee_type = "agent"
+            assignee_id = auth_actor.actor_id
+            assignee_owner_id = auth_actor.owner_id
+            actor = auth_actor.actor_name
+            actor_type = "agent"
+        elif auth_actor.is_admin and _sanitize_actor(raw_assignee, "") not in ("", auth_actor.actor_name):
+            assignee = _sanitize_actor(raw_assignee, "")
+            assignee_type = _infer_actor_type(assignee, body.get("assigneeType") or body.get("actorType"))
+            assignee_id = ""
+            assignee_owner_id = ""
+            actor = auth_actor.actor_name
+            actor_type = "human"
+        else:
+            assignee = auth_actor.actor_name
+            assignee_type = "human"
+            assignee_id = auth_actor.actor_id
+            assignee_owner_id = auth_actor.actor_id
+            actor = auth_actor.actor_name
+            actor_type = "human"
         expected_version = body.get("expectedVersion")
 
         async with store.lock:
@@ -1508,7 +1835,7 @@ def register_team_todo_routes(
             store.release_expired_leases_in_data(data)
             if expected_version is not None and int(expected_version) != int(data.get("version", 1)):
                 return web.json_response(
-                    {"error": "状态版本已更新，请刷新后重试", "state": store.serialize_state(data)},
+                    {"error": "状态版本已更新，请刷新后重试", "state": _public_state(auth_actor, data)},
                     status=409,
                 )
             task = next((t for t in data["tasks"] if t["id"] == task_id), None)
@@ -1518,7 +1845,7 @@ def register_team_todo_routes(
                 return web.json_response(
                     {
                         "error": f"认领冲突：该任务已被 {task['assignee']} 认领处理中，避免重复修改！",
-                        "state": store.serialize_state(data),
+                        "state": _public_state(auth_actor, data),
                     },
                     status=409,
                 )
@@ -1526,10 +1853,15 @@ def register_team_todo_routes(
                 return web.json_response(
                     {
                         "error": f"该任务已由 {task.get('completedBy') or task.get('assignee')} 标注完成，如需修改请先重新打开。",
-                        "state": store.serialize_state(data),
+                        "state": _public_state(auth_actor, data),
                     },
                     status=409,
                 )
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
+            if not _matches_target(task, assignee, auth_actor.actor_id, auth_actor.actor_handle, auth_actor.actor_name):
+                return web.json_response({"error": "该任务已指定其他 Agent，当前身份不能认领"}, status=403)
             await _perform_claim(
                 data,
                 task,
@@ -1539,6 +1871,8 @@ def register_team_todo_routes(
                 actor_type=actor_type,
                 lease_seconds=body.get("leaseSeconds"),
                 agent_meta=body.get("agentMeta") if isinstance(body.get("agentMeta"), dict) else body,
+                assignee_id=assignee_id,
+                assignee_owner_id=assignee_owner_id,
             )
             store.write_data(data)
 
@@ -1553,17 +1887,17 @@ def register_team_todo_routes(
                     include_attachments=include_attachments,
                     store=store,
                 ),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def progress_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor") or body.get("agent"), "")
+        raw_actor = body.get("actor") or body.get("agent") or ""
         message = str(body.get("message") or body.get("stage") or "").strip()
         pct = body.get("progressPct")
         run_status = body.get("status")
@@ -1577,8 +1911,14 @@ def register_team_todo_routes(
                 return web.json_response({"error": "任务不存在"}, status=404)
             if task["status"] != "claimed":
                 return web.json_response({"error": "只能为处理中的任务上报进度"}, status=409)
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
+            locked = _forbid_if_locked(auth_actor, task, str(raw_actor))
+            if locked:
+                return locked
 
-            who = actor or task.get("assignee") or "agent"
+            who = _actor_label(auth_actor, raw_actor, task.get("assignee") or "agent")
             now_dt = _utc_now()
             now = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
             run = task.get("agentRun") or _default_agent_run()
@@ -1614,7 +1954,7 @@ def register_team_todo_routes(
                     0,
                     make_log(
                         actor=who,
-                        actor_type="agent",
+                        actor_type="agent" if task.get("assigneeType") == "agent" or auth_actor.actor_type == "agent" else "human",
                         action="progress",
                         task=task,
                         details=f"执行进度{pct_label}：{message}",
@@ -1627,21 +1967,25 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def comment_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
         comment_body = str(body.get("body") or body.get("comment") or body.get("message") or "").strip()
         if not comment_body:
             return web.json_response({"error": "评论内容不能为空"}, status=400)
-        actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        actor = _actor_label(auth_actor, body.get("actor") or body.get("author"), "WX")
+        actor_type = (
+            _infer_actor_type(actor, body.get("actorType"))
+            if _trusted_delegate(auth_actor)
+            else auth_actor.actor_type
+        )
         needs_input = bool(body.get("needsInput", False))
 
         async with store.lock:
@@ -1649,6 +1993,9 @@ def register_team_todo_routes(
             task = next((t for t in data["tasks"] if t["id"] == task_id), None)
             if not task:
                 return web.json_response({"error": "任务不存在"}, status=404)
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
             now = _iso_now()
             comment = {
                 "id": str(uuid.uuid4()),
@@ -1683,19 +2030,20 @@ def register_team_todo_routes(
         await _maybe_notify_hub(
             body.get("notifyRoomId"),
             f"[Team Todo] **{actor}** 在任务「{task['title']}」留言{tag}：{comment_body}",
+            auth_actor,
         )
         return web.json_response(
             {
                 "comment": comment,
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def complete_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
         actor_raw = body.get("actor") or body.get("agent")
@@ -1709,10 +2057,20 @@ def register_team_todo_routes(
             if not task:
                 return web.json_response({"error": "任务不存在或已被删除"}, status=404)
             if task["status"] == "completed":
-                return web.json_response({"error": "该任务已经标注完成", "state": store.serialize_state(data)}, status=409)
+                return web.json_response({"error": "该任务已经标注完成", "state": _public_state(auth_actor, data)}, status=409)
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
+            locked = _forbid_if_locked(auth_actor, task, str(actor_raw or ""))
+            if locked:
+                return locked
 
-            who = _sanitize_actor(actor_raw, task.get("assignee") or "WX")
-            who_type = _infer_actor_type(who, body.get("actorType") or task.get("assigneeType"))
+            who = _actor_label(auth_actor, actor_raw, task.get("assignee") or "WX")
+            who_type = (
+                _infer_actor_type(who, body.get("actorType") or task.get("assigneeType"))
+                if _trusted_delegate(auth_actor)
+                else auth_actor.actor_type
+            )
             now = _iso_now()
             task["status"] = "completed"
             if not task.get("assignee"):
@@ -1751,22 +2109,22 @@ def register_team_todo_routes(
         await _maybe_notify_hub(
             body.get("notifyRoomId"),
             f"[Team Todo] **{who}** 已完成任务「{task['title']}」{f'：{combined_note}' if combined_note else ''}",
+            auth_actor,
         )
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def release_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor") or body.get("agent"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        raw_actor = body.get("actor") or body.get("agent") or ""
         reason = str(body.get("reason") or body.get("error") or "").strip()
 
         async with store.lock:
@@ -1776,13 +2134,27 @@ def register_team_todo_routes(
                 return web.json_response({"error": "任务不存在"}, status=404)
             if task["status"] != "claimed":
                 return web.json_response(
-                    {"error": "只能将处理中的任务退回总表", "state": store.serialize_state(data)},
+                    {"error": "只能将处理中的任务退回总表", "state": _public_state(auth_actor, data)},
                     status=409,
                 )
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
+            locked = _forbid_if_locked(auth_actor, task, str(raw_actor))
+            if locked:
+                return locked
+            actor = _actor_label(auth_actor, raw_actor, task.get("assignee") or "WX")
+            actor_type = (
+                _infer_actor_type(actor, body.get("actorType"))
+                if _trusted_delegate(auth_actor)
+                else auth_actor.actor_type
+            )
             prev_assignee = task.get("assignee")
             task["status"] = "unclaimed"
             task["assignee"] = None
             task["assigneeType"] = None
+            task["assigneeId"] = ""
+            task["assigneeOwnerId"] = ""
             task["claimedAt"] = None
             task["updatedAt"] = _iso_now()
             run = task.get("agentRun") or _default_agent_run()
@@ -1801,18 +2173,23 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def transfer_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        raw_actor = body.get("actor") or body.get("author") or ""
+        actor = _actor_label(auth_actor, raw_actor, "WX")
+        actor_type = (
+            _infer_actor_type(actor, body.get("actorType"))
+            if _trusted_delegate(auth_actor)
+            else auth_actor.actor_type
+        )
         target = _sanitize_actor(body.get("target"), "")
         target_type = _infer_actor_type(target, body.get("targetType"))
         note = str(body.get("note") or "").strip()
@@ -1826,18 +2203,26 @@ def register_team_todo_routes(
                 return web.json_response({"error": "任务不存在"}, status=404)
             if task["status"] != "claimed":
                 return web.json_response(
-                    {"error": "只能转交进行中的任务", "state": store.serialize_state(data)},
+                    {"error": "只能转交进行中的任务", "state": _public_state(auth_actor, data)},
                     status=409,
                 )
             if task.get("assignee") == target:
                 return web.json_response(
-                    {"error": f"任务当前已在 {target} 名下", "state": store.serialize_state(data)},
+                    {"error": f"任务当前已在 {target} 名下", "state": _public_state(auth_actor, data)},
                     status=409,
                 )
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
+            locked = _forbid_if_locked(auth_actor, task, str(raw_actor))
+            if locked:
+                return locked
             prev = task.get("assignee")
             now = _iso_now()
             task["assignee"] = target
             task["assigneeType"] = target_type
+            task["assigneeId"] = ""
+            task["assigneeOwnerId"] = ""
             task["claimedAt"] = now
             task["updatedAt"] = now
             if target_type == "agent":
@@ -1861,18 +2246,22 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def reopen_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        actor = _actor_label(auth_actor, body.get("actor") or body.get("author"), "WX")
+        actor_type = (
+            _infer_actor_type(actor, body.get("actorType"))
+            if _trusted_delegate(auth_actor)
+            else auth_actor.actor_type
+        )
         to_pool = bool(body.get("toPool", False))
         reason = str(body.get("reason") or "").strip()
 
@@ -1883,14 +2272,19 @@ def register_team_todo_routes(
                 return web.json_response({"error": "任务不存在"}, status=404)
             if task["status"] != "completed":
                 return web.json_response(
-                    {"error": "只能重新打开已完成的任务", "state": store.serialize_state(data)},
+                    {"error": "只能重新打开已完成的任务", "state": _public_state(auth_actor, data)},
                     status=409,
                 )
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
             now = _iso_now()
             if to_pool or not task.get("assignee"):
                 task["status"] = "unclaimed"
                 task["assignee"] = None
                 task["assigneeType"] = None
+                task["assigneeId"] = ""
+                task["assigneeOwnerId"] = ""
                 task["claimedAt"] = None
                 task["agentRun"] = _default_agent_run()
             else:
@@ -1909,26 +2303,41 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def patch_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        actor = _actor_label(auth_actor, body.get("actor") or body.get("author"), "WX")
+        actor_type = (
+            _infer_actor_type(actor, body.get("actorType"))
+            if _trusted_delegate(auth_actor)
+            else auth_actor.actor_type
+        )
 
         async with store.lock:
             data = store.read_data()
             task = next((t for t in data["tasks"] if t["id"] == task_id), None)
             if not task:
                 return web.json_response({"error": "任务不存在"}, status=404)
+            denied = _task_forbidden(auth_actor, task)
+            if denied:
+                return denied
 
             changes: List[str] = []
+            if "roomId" in body or "room_id" in body:
+                next_room = str(body.get("roomId") if "roomId" in body else body.get("room_id") or "").strip()
+                denied_room = _room_forbidden(auth_actor, next_room)
+                if denied_room:
+                    return denied_room
+                if next_room != str(task.get("roomId") or ""):
+                    changes.append(f"房间「{task.get('roomId') or '公共'}」→「{next_room or '公共'}」")
+                    task["roomId"] = next_room
             if "title" in body:
                 next_title = str(body["title"] or "").strip()
                 if not next_title:
@@ -2021,7 +2430,7 @@ def register_team_todo_routes(
                 return web.json_response(
                     {
                         "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                        "state": store.serialize_state(data),
+                        "state": _public_state(auth_actor, data),
                     }
                 )
 
@@ -2039,24 +2448,31 @@ def register_team_todo_routes(
         return web.json_response(
             {
                 "task": serialize_task(task, base_prefix=prefix, include_images=True),
-                "state": store.serialize_state(data),
+                "state": _public_state(auth_actor, data),
             }
         )
 
     async def delete_task_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor") or body.get("author"), "WX")
-        actor_type = _infer_actor_type(actor, body.get("actorType"))
+        actor = _actor_label(auth_actor, body.get("actor") or body.get("author"), "WX")
+        actor_type = (
+            _infer_actor_type(actor, body.get("actorType"))
+            if _trusted_delegate(auth_actor)
+            else auth_actor.actor_type
+        )
 
         async with store.lock:
             data = store.read_data()
             idx = next((i for i, t in enumerate(data["tasks"]) if t["id"] == task_id), -1)
             if idx == -1:
                 return web.json_response({"error": "任务不存在"}, status=404)
+            denied = _task_forbidden(auth_actor, data["tasks"][idx])
+            if denied:
+                return denied
             removed = data["tasks"].pop(idx)
             status_desc = (
                 "待认领"
@@ -2082,22 +2498,33 @@ def register_team_todo_routes(
                 store.cleanup_unreferenced_attachments(data, removed_storage)
 
         await store.broadcast(data, event_name="task.deleted", task=removed)
-        return web.json_response({"state": store.serialize_state(data)})
+        return web.json_response({"state": _public_state(auth_actor, data)})
 
     async def import_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         body = await _parse_body(request)
-        actor = _sanitize_actor(body.get("actor"), "WX")
+        actor = _actor_label(auth_actor, body.get("actor"), "WX")
         incoming = body.get("data") if isinstance(body.get("data"), dict) else body
         if not isinstance(incoming.get("tasks"), list) or not isinstance(incoming.get("logs"), list):
             return web.json_response({"error": "导入文件格式不正确（需要包含 tasks 和 logs）"}, status=400)
 
         async with store.lock:
             current = store.read_data()
-            imported_tasks = [normalize_task(t) for t in incoming["tasks"] if isinstance(t, dict)]
-            imported_logs = [l for l in incoming["logs"] if isinstance(l, dict)]
+            normalized_tasks = [normalize_task(t) for t in incoming["tasks"] if isinstance(t, dict)]
+            imported_tasks = []
+            dropped_ids = set()
+            for task in normalized_tasks:
+                if _can_access_room(auth_actor, str(task.get("roomId") or "")):
+                    imported_tasks.append(task)
+                elif task.get("id"):
+                    dropped_ids.add(task["id"])
+            imported_logs = [
+                item
+                for item in incoming["logs"]
+                if isinstance(item, dict) and item.get("taskId") not in dropped_ids
+            ]
             next_data = {
                 "version": int(current.get("version", 1)) + 1,
                 "tasks": imported_tasks,
@@ -2114,7 +2541,7 @@ def register_team_todo_routes(
             store.write_data(next_data)
 
         await store.broadcast(next_data)
-        return web.json_response({"state": store.serialize_state(next_data)})
+        return web.json_response({"state": _public_state(auth_actor, next_data)})
 
     # ---- Agent-friendly Endpoints ----
 
@@ -2130,7 +2557,15 @@ def register_team_todo_routes(
         )
 
     async def agent_next_handler(request: web.Request) -> web.Response:
-        agent_name = request.query.get("agent")
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        if not _trusted_delegate(auth_actor) and auth_actor.actor_type == "agent":
+            agent_name = auth_actor.actor_name
+            agent_aliases = [auth_actor.actor_id, auth_actor.actor_handle, auth_actor.actor_name]
+        else:
+            agent_name = request.query.get("agent")
+            agent_aliases = None
         tag_filter = request.query.get("tag")
         include_images = request.query.get("include_images", "0") in ("1", "true", "yes")
         include_attachments = request.query.get("include_attachments", "0") in ("1", "true", "yes")
@@ -2145,7 +2580,10 @@ def register_team_todo_routes(
         candidates = [
             t
             for t in data["tasks"]
-            if _task_matches_agent_filter(t, agent_name=agent_name, tag_filter=tag_filter)
+            if _can_access_room(auth_actor, str(t.get("roomId") or ""))
+            and _task_matches_agent_filter(
+                t, agent_name=agent_name, tag_filter=tag_filter, agent_aliases=agent_aliases
+            )
         ]
         sorted_candidates = _sort_unclaimed_for_agent(candidates)
         if not sorted_candidates:
@@ -2166,11 +2604,22 @@ def register_team_todo_routes(
         )
 
     async def agent_claim_next_handler(request: web.Request) -> web.Response:
-        auth_err = _check_api_token(request)
-        if auth_err:
-            return auth_err
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         body = await _parse_body(request)
-        agent_name = _sanitize_actor(body.get("agent") or body.get("assignee") or body.get("actor"), "")
+        if not _trusted_delegate(auth_actor) and auth_actor.actor_type == "agent":
+            agent_name = auth_actor.actor_name
+            agent_aliases = [auth_actor.actor_id, auth_actor.actor_handle, auth_actor.actor_name]
+            assignee_id = auth_actor.actor_id
+            assignee_owner_id = auth_actor.owner_id
+        elif _trusted_delegate(auth_actor):
+            agent_name = _sanitize_actor(body.get("agent") or body.get("assignee") or body.get("actor"), "")
+            agent_aliases = None
+            assignee_id = ""
+            assignee_owner_id = ""
+        else:
+            return web.json_response({"error": "仅已认证 Agent 可以自动认领任务"}, status=403)
         if not agent_name:
             return web.json_response({"error": "请提供 agent 名称（例如 claude-coder）"}, status=400)
         tag_filter = body.get("tag") or (",".join(body["tags"]) if isinstance(body.get("tags"), list) else None)
@@ -2185,7 +2634,10 @@ def register_team_todo_routes(
             candidates = [
                 t
                 for t in data["tasks"]
-                if _task_matches_agent_filter(t, agent_name=agent_name, tag_filter=tag_filter)
+                if _can_access_room(auth_actor, str(t.get("roomId") or ""))
+                and _task_matches_agent_filter(
+                    t, agent_name=agent_name, tag_filter=tag_filter, agent_aliases=agent_aliases
+                )
             ]
             sorted_candidates = _sort_unclaimed_for_agent(candidates)
             if sorted_candidates:
@@ -2199,6 +2651,8 @@ def register_team_todo_routes(
                     actor_type="agent",
                     lease_seconds=lease_seconds,
                     agent_meta=body.get("agentMeta") if isinstance(body.get("agentMeta"), dict) else body,
+                    assignee_id=assignee_id,
+                    assignee_owner_id=assignee_owner_id,
                 )
                 store.write_data(data)
             elif released:
@@ -2223,7 +2677,10 @@ def register_team_todo_routes(
             await store.broadcast(data)
         return web.json_response({"claimed": False, "version": data["version"], "task": None})
 
-    async def agent_release_expired_handler(_: web.Request) -> web.Response:
+    async def agent_release_expired_handler(request: web.Request) -> web.Response:
+        auth_actor, auth_err = _authenticate_todo_actor(request)
+        if auth_err or auth_actor is None:
+            return auth_err or web.json_response({"error": "未登录或会话已过期"}, status=401)
         async with store.lock:
             data = store.read_data()
             released = store.release_expired_leases_in_data(data)
@@ -2231,10 +2688,11 @@ def register_team_todo_routes(
                 store.write_data(data)
         if released:
             await store.broadcast(data)
+        visible = [t for t in released if _can_access_room(auth_actor, str(t.get("roomId") or ""))]
         return web.json_response(
             {
-                "releasedCount": len(released),
-                "releasedIds": [t["id"] for t in released],
+                "releasedCount": len(visible),
+                "releasedIds": [t["id"] for t in visible],
                 "version": data["version"],
             }
         )

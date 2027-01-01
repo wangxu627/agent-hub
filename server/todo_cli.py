@@ -26,8 +26,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 DEFAULT_URL = os.environ.get("TEAM_TODO_URL", "http://127.0.0.1:8765/todo")
-DEFAULT_TOKEN = os.environ.get("TEAM_TODO_API_TOKEN", "")
 DEFAULT_AGENT = os.environ.get("TEAM_TODO_AGENT", "")
+
+
+def resolve_token(explicit: Optional[str] = None) -> str:
+    """Prefer an explicit flag, then TEAM_TODO_API_TOKEN, then AGENTHUB_TOKEN."""
+    if explicit:
+        return explicit
+    return os.environ.get("TEAM_TODO_API_TOKEN") or os.environ.get("AGENTHUB_TOKEN") or ""
 DATA_IMAGE_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 
 
@@ -247,7 +253,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="CLI for AI Agents to discover, claim, update, and complete Team Todo tasks.",
     )
     parser.add_argument("--url", default=DEFAULT_URL, help=f"Team Todo base URL (default: {DEFAULT_URL})")
-    parser.add_argument("--token", default=DEFAULT_TOKEN, help="Optional TEAM_TODO_API_TOKEN")
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="Auth token (defaults to TEAM_TODO_API_TOKEN or AGENTHUB_TOKEN)",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print raw JSON output")
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -355,7 +365,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     base_url = _normalize_base_url(args.url)
-    token = args.token or ""
+    token = resolve_token(args.token)
 
     if args.command == "guide":
         code, data, raw = _request(base_url, "/api/agent/guide", token=token)

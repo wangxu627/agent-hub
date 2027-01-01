@@ -106,6 +106,9 @@ def test_password_auth_ownership_and_offline_queue_and_tasks(tmp_path: Path) -> 
                 # Unauthenticated message post must fail with 401
                 r_unauth = await client_a.post("/api/rooms/general/messages", json={"content": "hi"})
                 assert r_unauth.status == 401
+                assert (await client_a.get("/api/audit-logs")).status == 401
+                assert (await client_a.get("/api/tasks")).status == 401
+                assert (await client_a.get("/api/rooms/general/messages")).status == 401
 
                 # Register User A & User B
                 reg_a = await client_a.post(
@@ -121,6 +124,9 @@ def test_password_auth_ownership_and_offline_queue_and_tasks(tmp_path: Path) -> 
                 )
                 assert reg_b.status == 201
                 user_b = (await reg_b.json())["user"]
+
+                assert (await client_a.get(f"/api/tasks?owner_id={user_b['id']}")).status == 403
+                assert (await client_a.get(f"/api/audit-logs?owner_id={user_b['id']}")).status == 403
 
                 # User B creates an agent
                 ag_resp = await client_b.post(

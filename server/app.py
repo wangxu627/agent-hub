@@ -40,13 +40,23 @@ class AgentSession:
     status_detail: str = ""
     adapter_name: str = "unknown"
 
+
+@dataclass
+class UserSocketSession:
+    ws: web.WebSocketResponse
+    user_id: str
+    session_token: str
+    is_admin: bool = False
+
+
 class ChatHub:
     """Central real-time message router, membership manager & presence broker."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
-        self.user_sockets: Set[web.WebSocketResponse] = set()
+        self.user_sessions: List[UserSocketSession] = []
         self.agent_sessions: Dict[str, AgentSession] = {}
+        self._message_actors: Dict[int, str] = {}
 
     @staticmethod
     def extract_mentions(content: str, members: Optional[List[Dict[str, Any]]] = None) -> List[str]:
@@ -65,6 +75,17 @@ class ChatHub:
         for raw in MENTION_RE.findall(content):
             found.append(raw.lower())
         return list(dict.fromkeys(found))
+
+    def visible_participants(self, user_id: str) -> List[Dict[str, Any]]:
+        """Participants who share a room with this user. Private-room strangers stay hidden."""
+        visible_ids = {user_id} if user_id else set()
+        for room in self.db.list_rooms_for_participant(user_id):
+            visible_ids.update(room.get("member_ids") or [])
+        return [
+            self.sanitize_participant(p)
+            for p in self.db.list_participants()
+            if p["id"] in visible_ids
+        ]
 
     def sanitize_participant(self, p: Dict[str, Any], include_token: bool = False) -> Dict[str, Any]:
         item = dict(p)
@@ -87,26 +108,109 @@ class ChatHub:
             item["online"] = True
             item["status"] = "online"
         return item
-    async def broadcast_to_users(self, payload: Dict[str, Any]) -> None:
+    def _is_user_session_valid(self, sess: UserSocketSession) -> Optional[Dict[str, Any]]:
+        if sess.ws.closed:
+            return None
+        user = self.db.get_user_session(sess.session_token)
+        if not user or user.get("id") != sess.user_id:
+            return None
+        return user
+
+    async def _drop_and_close_user_session(
+        self,
+        sess: UserSocketSession,
+        code: int = 4001,
+        reason: bytes = b"Session revoked",
+    ) -> None:
+        try:
+            self.user_sessions.remove(sess)
+        except ValueError:
+            pass
+        if not sess.ws.closed:
+            try:
+                await sess.ws.close(code=code, message=reason)
+            except Exception:
+                pass
+
+    async def disconnect_user_sessions(
+        self,
+        user_id: str,
+        session_token: Optional[str] = None,
+        exclude_token: Optional[str] = None,
+        reason: bytes = b"Session revoked",
+    ) -> None:
+        targets = [
+            s
+            for s in list(self.user_sessions)
+            if s.user_id == user_id
+            and (session_token is None or s.session_token == session_token)
+            and (exclude_token is None or s.session_token != exclude_token)
+        ]
+        for sess in targets:
+            await self._drop_and_close_user_session(sess, reason=reason)
+
+    async def send_to_user(self, user_id: str, payload: Dict[str, Any]) -> None:
+        if not user_id:
+            return
         data = json.dumps(payload, ensure_ascii=False)
-        dead: List[web.WebSocketResponse] = []
-        for ws in list(self.user_sockets):
-            if ws.closed:
-                dead.append(ws)
+        for sess in list(self.user_sessions):
+            if sess.user_id != user_id:
+                continue
+            if not self._is_user_session_valid(sess):
+                await self._drop_and_close_user_session(sess)
                 continue
             try:
-                await ws.send_str(data)
+                await sess.ws.send_str(data)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.user_sockets.discard(ws)
+                await self._drop_and_close_user_session(sess)
+
+    async def broadcast_to_room(self, room_id: str, payload: Dict[str, Any]) -> None:
+        if not room_id:
+            return
+        data = json.dumps(payload, ensure_ascii=False)
+        for sess in list(self.user_sessions):
+            if not self._is_user_session_valid(sess):
+                await self._drop_and_close_user_session(sess)
+                continue
+            if not self.db.is_room_member(room_id, sess.user_id):
+                continue
+            try:
+                await sess.ws.send_str(data)
+            except Exception:
+                await self._drop_and_close_user_session(sess)
 
     async def broadcast_presence(self) -> None:
-        participants = [self.sanitize_participant(p) for p in self.db.list_participants()]
-        await self.broadcast_to_users({"type": "presence.snapshot", "participants": participants})
+        for sess in list(self.user_sessions):
+            if not self._is_user_session_valid(sess):
+                await self._drop_and_close_user_session(sess)
+                continue
+            data = json.dumps(
+                {
+                    "type": "presence.snapshot",
+                    "participants": self.visible_participants(sess.user_id),
+                },
+                ensure_ascii=False,
+            )
+            try:
+                await sess.ws.send_str(data)
+            except Exception:
+                await self._drop_and_close_user_session(sess)
 
     async def broadcast_rooms(self) -> None:
-        await self.broadcast_to_users({"type": "rooms.snapshot", "rooms": self.db.list_rooms()})
+        for sess in list(self.user_sessions):
+            if not self._is_user_session_valid(sess):
+                await self._drop_and_close_user_session(sess)
+                continue
+            rooms = self.db.list_rooms_for_participant(sess.user_id)
+            data = json.dumps({"type": "rooms.snapshot", "rooms": rooms}, ensure_ascii=False)
+            try:
+                await sess.ws.send_str(data)
+            except Exception:
+                await self._drop_and_close_user_session(sess)
+
+    async def broadcast_rooms_and_presence(self) -> None:
+        await self.broadcast_presence()
+        await self.broadcast_rooms()
 
     def should_trigger_agent(
         self,
@@ -141,23 +245,49 @@ class ChatHub:
         agent: Dict[str, Any],
         message: Dict[str, Any],
         is_replay: bool = False,
+        acting_user_id: Optional[str] = None,
     ) -> bool:
-        sess = self.agent_sessions.get(agent["id"])
+        fresh_agent = self.db.get_participant_by_id(agent["id"])
+        if not fresh_agent or fresh_agent.get("kind") != "agent":
+            return False
+        room_id = message["room_id"]
+        if not self.db.is_room_member(room_id, fresh_agent["id"]):
+            return False
+        sender_id = message.get("sender_id") or ""
+        if sender_id:
+            fresh_sender = self.db.get_participant_by_id(sender_id)
+            if not fresh_sender or not self.db.is_room_member(room_id, sender_id):
+                return False
+
+        sess = self.agent_sessions.get(fresh_agent["id"])
         if not sess or sess.ws.closed:
             return False
-        room = self.db.get_room(message["room_id"])
-        recent_context = self.db.get_recent_messages(message["room_id"], limit=12)
-        owner_id = agent.get("owner_id") or ""
-        owner_name = agent.get("owner_name") or "me"
-        sender_id = message.get("sender_id") or ""
+        room = self.db.get_room(room_id)
+        if not room:
+            return False
+        recent_context = self.db.get_recent_messages(room_id, limit=12)
+        owner_id = (fresh_agent.get("owner_id") or "").strip()
+        owner_name = fresh_agent.get("owner_name") or "me"
+        sender_kind = message.get("sender_kind") or "human"
+        msg_id = message.get("id")
+        recorded_actor = self._message_actors.get(int(msg_id)) if msg_id is not None else None
+        effective_actor_id = acting_user_id or recorded_actor or sender_id
+        # Spec §2 & §3.1: Other Bots NEVER get owner tier; admin impersonation NEVER grants target owner tier.
+        is_owner = bool(
+            sender_kind == "human"
+            and owner_id
+            and effective_actor_id == owner_id
+            and sender_id == owner_id
+        )
         caller = {
             "sender_id": sender_id,
             "sender_name": message.get("sender_name") or "",
-            "sender_kind": message.get("sender_kind") or "human",
-            "is_owner": bool(owner_id and sender_id == owner_id),
+            "sender_kind": sender_kind,
+            "is_owner": is_owner,
             "owner_id": owner_id,
             "owner_name": owner_name,
         }
+        audience = self.db.get_room_audience(room_id, owner_id)
         payload = {
             "type": "message.created",
             "room": room,
@@ -165,6 +295,7 @@ class ChatHub:
             "context": recent_context,
             "is_replay": is_replay,
             "caller": caller,
+            "audience": audience,
         }
         try:
             await sess.ws.send_str(json.dumps(payload, ensure_ascii=False))
@@ -178,6 +309,8 @@ class ChatHub:
         sender: Dict[str, Any],
         content: str,
         reply_to: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+        acting_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         room = self.db.get_room(room_id)
         if not room:
@@ -210,16 +343,24 @@ class ChatHub:
             mentions=mentions,
             reply_to=reply_to,
             agent_hop=agent_hop,
+            idempotency_key=idempotency_key,
         )
+        if msg.get("deduplicated"):
+            return msg
+
+        if acting_user_id and acting_user_id != sender["id"] and msg.get("id") is not None:
+            self._message_actors[int(msg["id"])] = acting_user_id
+
         msg["mentioned_human_ids"] = mentioned_human_ids
 
-        await self.broadcast_to_users(
+        await self.broadcast_to_room(
+            room_id,
             {
                 "type": "message.created",
                 "room_name": room["name"],
                 "message": msg,
                 "mentioned_human_ids": mentioned_human_ids,
-            }
+            },
         )
 
         max_hops = int(room.get("max_agent_hops", 4))
@@ -229,19 +370,25 @@ class ChatHub:
             if member["kind"] != "agent":
                 continue
             if self.should_trigger_agent(member, msg, max_hops):
-                ok = await self.push_event_to_agent(member, msg, is_replay=False)
+                ok = await self.push_event_to_agent(
+                    member,
+                    msg,
+                    is_replay=False,
+                    acting_user_id=acting_user_id,
+                )
                 if ok:
                     triggered.append(f"@{member['handle']}")
                 else:
                     offline_agents.append(member)
         for off_ag in offline_agents:
-            await self.broadcast_to_users(
+            await self.broadcast_to_room(
+                room_id,
                 {
                     "type": "agent.offline_queued",
                     "room_id": room_id,
                     "agent_id": off_ag["id"],
                     "agent_name": off_ag["display_name"],
-                }
+                },
             )
             self._maybe_spawn_offline_fallback(room_id, off_ag, msg)
         print(
@@ -256,6 +403,9 @@ class ChatHub:
         agent: Dict[str, Any],
         trigger_msg: Dict[str, Any],
     ) -> None:
+        # Spec §3.5: Offline cloud fallback is disabled by default and may only use confirmed_public_sandbox.
+        if (os.environ.get("AGENTHUB_ENABLE_OFFLINE_FALLBACK") or "").strip() != "1":
+            return
         api_key = (os.environ.get("FALLBACK_LLM_API_KEY") or "").strip()
         if not api_key:
             return
@@ -266,6 +416,8 @@ class ChatHub:
             return
         summary_row = self.db.get_agent_summary(agent["id"])
         if not summary_row or not (summary_row.get("summary") or "").strip():
+            return
+        if (summary_row.get("source") or "").strip() != "confirmed_public_sandbox":
             return
         asyncio.create_task(
             self._run_offline_fallback_reply(room_id, agent, trigger_msg, summary_row["summary"])
@@ -327,23 +479,39 @@ class ChatHub:
         self, agent: Dict[str, Any], client_cursors: Dict[str, int]
     ) -> int:
         replayed = 0
-        rooms = self.db.get_agent_rooms(agent["id"])
+        fresh_agent = self.db.get_participant_by_id(agent["id"])
+        if not fresh_agent or fresh_agent.get("kind") != "agent":
+            return 0
+        rooms = self.db.get_agent_rooms(fresh_agent["id"])
+        batch_size = 100
         for room_id in rooms:
             room = self.db.get_room(room_id)
             if not room:
                 continue
-            server_cursor = self.db.get_agent_cursor(agent["id"], room_id)
+            server_cursor = self.db.get_agent_cursor(fresh_agent["id"], room_id)
             client_cursor = int(client_cursors.get(room_id, 0))
-            since_seq = max(server_cursor, client_cursor)
-            missed = self.db.get_messages(room_id, after_seq=since_seq, limit=50)
+            cursor = max(server_cursor, client_cursor)
             max_hops = int(room.get("max_agent_hops", 4))
-            for msg in missed:
-                if self.should_trigger_agent(agent, msg, max_hops):
-                    ok = await self.push_event_to_agent(agent, msg, is_replay=True)
-                    if ok:
+            has_pending_trigger = False
+            while True:
+                if not self.db.is_room_member(room_id, fresh_agent["id"]):
+                    break
+                batch = self.db.get_messages(room_id, after_seq=cursor, limit=batch_size)
+                if not batch:
+                    break
+                for msg in batch:
+                    cursor = int(msg["seq"])
+                    if self.should_trigger_agent(fresh_agent, msg, max_hops):
+                        has_pending_trigger = True
+                        ok = await self.push_event_to_agent(fresh_agent, msg, is_replay=True)
+                        if not ok:
+                            # Stop immediately. Skipping a failed push would let a later
+                            # non-trigger message or a later ack move the cursor past it.
+                            return replayed
                         replayed += 1
-                else:
-                    self.db.set_agent_cursor(agent["id"], room_id, msg["seq"])
+                    else:
+                        if not has_pending_trigger:
+                            self.db.set_agent_cursor(fresh_agent["id"], room_id, cursor)
         return replayed
 
 
@@ -357,7 +525,19 @@ def create_app(
 ) -> web.Application:
     db = Database(db_path=db_path)
     hub = ChatHub(db=db)
-    resolved_auth_mode = (auth_mode or os.environ.get("AGENTHUB_AUTH_MODE", "password")).strip().lower()
+    if auth_mode is not None:
+        resolved_auth_mode = auth_mode.strip().lower()
+    else:
+        env_mode = os.environ.get("AGENTHUB_AUTH_MODE", "password").strip().lower()
+        if env_mode == "dev" and os.environ.get("AGENTHUB_ALLOW_DEV_AUTH", "").strip() != "1":
+            print(
+                "[AgentHub 安全警告] AGENTHUB_AUTH_MODE=dev 未设置 AGENTHUB_ALLOW_DEV_AUTH=1，已强制回退为 password 鉴权模式。",
+                file=sys.stderr,
+                flush=True,
+            )
+            resolved_auth_mode = "password"
+        else:
+            resolved_auth_mode = env_mode
     if resolved_auth_mode not in ("dev", "password"):
         resolved_auth_mode = "password"
 
@@ -368,19 +548,22 @@ def create_app(
 
     web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web"))
     web_dist_dir = os.path.join(web_dir, "dist")
-    def _get_session_user(request: web.Request) -> Optional[Dict[str, Any]]:
+
+    def _extract_session_token(request: web.Request) -> str:
         token = request.cookies.get(SESSION_COOKIE_NAME) or ""
         if not token:
             auth_header = request.headers.get("Authorization", "")
             if auth_header.startswith("Bearer "):
                 token = auth_header.removeprefix("Bearer ").strip()
+        return token
+
+    def _get_session_user(request: web.Request) -> Optional[Dict[str, Any]]:
+        token = _extract_session_token(request)
         if not token:
             return None
         return db.get_user_session(token)
 
-    def _require_password_user(request: web.Request) -> tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
-        if resolved_auth_mode != "password":
-            return None, None
+    def _require_auth_user(request: web.Request) -> tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
         user = _get_session_user(request)
         if not user:
             return None, web.json_response({"error": "未登录或会话已过期"}, status=401)
@@ -389,13 +572,9 @@ def create_app(
     def _resolve_acting_human(
         user: Optional[Dict[str, Any]], requested_id: Optional[str]
     ) -> tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
-        clean_req = (requested_id or "").strip()
         if user is None:
-            target_id = clean_req or "user-owner"
-            target = db.get_participant_by_id(target_id)
-            if not target:
-                return None, web.json_response({"error": "sender not found"}, status=404)
-            return target, None
+            return None, web.json_response({"error": "未登录或会话已过期"}, status=401)
+        clean_req = (requested_id or "").strip()
         if not clean_req or clean_req == user["id"]:
             return user, None
         if not user.get("is_admin"):
@@ -412,15 +591,25 @@ def create_app(
             return web.Response(body=f.read(), content_type="text/html", charset="utf-8")
 
     async def get_bootstrap(request: web.Request) -> web.Response:
-        rooms = db.list_rooms()
-        participants = [hub.sanitize_participant(p) for p in db.list_participants()]
         current_user = _get_session_user(request)
+        if not current_user:
+            return web.json_response(
+                {
+                    "rooms": [],
+                    "participants": [],
+                    "auth_mode": resolved_auth_mode,
+                    "current_user": None,
+                    "lan_ip": _detect_lan_ip() or "",
+                }
+            )
+        rooms = db.list_rooms_for_participant(current_user["id"])
+        participants = hub.visible_participants(current_user["id"])
         return web.json_response(
             {
                 "rooms": rooms,
                 "participants": participants,
                 "auth_mode": resolved_auth_mode,
-                "current_user": hub.sanitize_participant(current_user) if current_user else None,
+                "current_user": hub.sanitize_participant(current_user),
                 "lan_ip": _detect_lan_ip() or "",
             }
         )
@@ -476,9 +665,12 @@ def create_app(
         return resp
 
     async def auth_logout(request: web.Request) -> web.Response:
-        token = request.cookies.get(SESSION_COOKIE_NAME) or ""
+        token = _extract_session_token(request)
+        user = db.get_user_session(token) if token else None
         if token:
             db.delete_user_session(token)
+        if user:
+            await hub.disconnect_user_sessions(user["id"], session_token=token, reason=b"Logged out")
         resp = web.json_response({"ok": True})
         resp.del_cookie(SESSION_COOKIE_NAME, path="/")
         return resp
@@ -493,11 +685,9 @@ def create_app(
         )
 
     async def auth_change_password(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
-        if not user:
-            return web.json_response({"error": "dev 模式不支持修改密码"}, status=400)
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         data = await request.json()
         old_pw = str(data.get("old_password") or "")
         new_pw = str(data.get("new_password") or "")
@@ -506,13 +696,25 @@ def create_app(
         if not db.authenticate_human(user["handle"], old_pw):
             return web.json_response({"error": "原密码不正确"}, status=401)
         db.set_human_password(user["id"], new_pw)
-        return web.json_response({"ok": True})
+        db.delete_sessions_for_user(user["id"])
+        sess = db.create_user_session(user["id"])
+        await hub.disconnect_user_sessions(user["id"], exclude_token=sess["session_token"], reason=b"Password changed")
+        resp = web.json_response({"ok": True})
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            sess["session_token"],
+            httponly=True,
+            samesite="Lax",
+            max_age=7 * 86400,
+            path="/",
+        )
+        return resp
 
     async def admin_create_user(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
-        if resolved_auth_mode == "password" and (not user or not user.get("is_admin")):
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        if not user.get("is_admin"):
             return web.json_response({"error": "仅管理员可以创建他人账号"}, status=403)
         data = await request.json()
         handle = (data.get("handle") or "").strip()
@@ -538,10 +740,10 @@ def create_app(
         return web.json_response({"user": hub.sanitize_participant(created)}, status=201)
 
     async def admin_set_user_password(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
-        if resolved_auth_mode == "password" and (not user or not user.get("is_admin")):
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        if not user.get("is_admin"):
             return web.json_response({"error": "仅管理员可以设置他人密码"}, status=403)
         target_id = request.match_info["user_id"]
         target = db.get_participant_by_id(target_id)
@@ -552,18 +754,20 @@ def create_app(
         if len(password) < 4:
             return web.json_response({"error": "密码长度至少为 4 位"}, status=400)
         db.set_human_password(target_id, password)
+        db.delete_sessions_for_user(target_id)
+        await hub.disconnect_user_sessions(target_id, reason=b"Password reset by admin")
         updated = db.get_participant_by_id(target_id)
         await hub.broadcast_presence()
         return web.json_response({"ok": True, "user": hub.sanitize_participant(updated)})  # type: ignore[arg-type]
 
     async def admin_delete_user(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
-        if resolved_auth_mode == "password" and (not user or not user.get("is_admin")):
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        if not user.get("is_admin"):
             return web.json_response({"error": "仅管理员可以删除用户"}, status=403)
         target_id = request.match_info["user_id"]
-        if user and target_id == user["id"]:
+        if target_id == user["id"]:
             return web.json_response({"error": "不能删除当前登录的管理员账号"}, status=400)
         if target_id == "user-owner":
             return web.json_response({"error": "不能删除系统默认群主账号"}, status=400)
@@ -573,6 +777,7 @@ def create_app(
         ok, deleted_agent_ids = db.delete_human(target_id)
         if not ok:
             return web.json_response({"error": "用户不存在"}, status=404)
+        await hub.disconnect_user_sessions(target_id, reason=b"Account deleted")
         for aid in deleted_agent_ids:
             sess = hub.agent_sessions.pop(aid, None)
             if sess and not sess.ws.closed:
@@ -583,17 +788,25 @@ def create_app(
         await hub.broadcast_presence()
         await hub.broadcast_rooms()
         return web.json_response({"deleted_user": target_id, "deleted_agents": deleted_agent_ids})
+
     async def list_room_messages(request: web.Request) -> web.Response:
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         room_id = request.match_info["room_id"]
+        if not db.get_room(room_id):
+            return web.json_response({"error": "room not found"}, status=404)
+        if not db.is_room_member(room_id, user["id"]):
+            return web.json_response({"error": "无权查看该房间消息（非本群成员）"}, status=403)
         after_seq = int(request.query.get("after_seq", "0"))
         limit = int(request.query.get("limit", "100"))
         msgs = db.get_messages(room_id, after_seq=after_seq, limit=limit)
         return web.json_response({"room_id": room_id, "messages": msgs})
 
     async def create_room(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         data = await request.json()
         name = (data.get("name") or "").strip()
         if not name:
@@ -622,20 +835,31 @@ def create_app(
         return web.json_response({"room": room}, status=201)
 
     async def update_room(request: web.Request) -> web.Response:
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         room_id = request.match_info["room_id"]
+        room = db.get_room(room_id)
+        if not room:
+            return web.json_response({"error": "not found"}, status=404)
+        if not db.is_room_member(room_id, user["id"]) and not user.get("is_admin"):
+            return web.json_response({"error": "无权修改该房间配置（非房间成员）"}, status=403)
         data = await request.json()
         if "max_agent_hops" in data:
             db.update_room_hops(room_id, int(data["max_agent_hops"]))
         room = db.get_room(room_id)
-        if not room:
-            return web.json_response({"error": "not found"}, status=404)
         await hub.broadcast_rooms()
         return web.json_response({"room": room})
 
     async def add_room_members(request: web.Request) -> web.Response:
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         room_id = request.match_info["room_id"]
         if not db.get_room(room_id):
             return web.json_response({"error": "room not found"}, status=404)
+        if not db.is_room_member(room_id, user["id"]) and not user.get("is_admin"):
+            return web.json_response({"error": "无权添加该房间成员（非房间成员）"}, status=403)
         data = await request.json()
         pids = list(data.get("participant_ids") or [])
         if data.get("include_owned_agents"):
@@ -649,18 +873,23 @@ def create_app(
         return web.json_response({"room": room})
 
     async def remove_room_member(request: web.Request) -> web.Response:
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         room_id = request.match_info["room_id"]
         pid = request.match_info["participant_id"]
         if not db.get_room(room_id):
             return web.json_response({"error": "room not found"}, status=404)
+        if not db.is_room_member(room_id, user["id"]) and not user.get("is_admin"):
+            return web.json_response({"error": "无权移除该房间成员（非房间成员）"}, status=403)
         room = db.remove_room_member(room_id, pid)
         await hub.broadcast_rooms()
         return web.json_response({"room": room})
 
     async def join_room_by_code(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         data = await request.json()
         code = (data.get("invite_code") or "").strip()
         acting_member, act_err = _resolve_acting_human(user, data.get("participant_id"))
@@ -681,9 +910,9 @@ def create_app(
         return web.json_response({"room": room})
 
     async def create_agent(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         data = await request.json()
         display_name = (data.get("display_name") or data.get("handle") or "").strip()
         handle = (data.get("handle") or "").strip() or None
@@ -695,6 +924,10 @@ def create_app(
         owner_name = owner["display_name"] if owner else (data.get("owner_name") or "me").strip()
         owner_handle = owner["handle"] if owner else "user"
         room_ids = data.get("room_ids")
+        if room_ids is not None:
+            room_ids = [rid for rid in room_ids if db.is_room_member(rid, owner_id) or user.get("is_admin")]
+        else:
+            room_ids = [r["id"] for r in db.list_rooms_for_participant(owner_id)]
         avatar = (data.get("avatar") or "").strip()
         if avatar and not AVATAR_KEY_RE.fullmatch(avatar):
             return web.json_response({"error": "头像标识无效"}, status=400)
@@ -722,13 +955,18 @@ def create_app(
     async def create_human(request: web.Request) -> web.Response:
         if resolved_auth_mode == "password":
             return web.json_response({"error": "密码鉴权模式下请使用 /api/auth/register 注册账号"}, status=403)
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        if not user.get("is_admin"):
+            return web.json_response({"error": "仅管理员允许创建开发测试用户"}, status=403)
         data = await request.json()
         handle = (data.get("handle") or "").strip()
         display_name = (data.get("display_name") or handle).strip()
         room_ids = data.get("room_ids")
         if not handle:
             return web.json_response({"error": "handle is required"}, status=400)
-        user = db.create_human(
+        created = db.create_human(
             handle=handle,
             display_name=display_name,
             avatar_color=data.get("avatar_color") or "#06b6d4",
@@ -736,29 +974,29 @@ def create_app(
         )
         await hub.broadcast_presence()
         await hub.broadcast_rooms()
-        return web.json_response({"user": hub.sanitize_participant(user)}, status=201)
+        return web.json_response({"user": hub.sanitize_participant(created)}, status=201)
 
     async def get_agent_detail(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         agent_id = request.match_info["agent_id"]
         agent = db.get_participant_by_id(agent_id)
         if not agent or agent["kind"] != "agent":
             return web.json_response({"error": "agent not found"}, status=404)
-        if user and agent.get("owner_id") != user["id"]:
+        if agent.get("owner_id") != user["id"]:
             return web.json_response({"error": "无权查看他人 Bot 的接入凭证"}, status=403)
         return web.json_response({"agent": hub.sanitize_participant(agent, include_token=True)})
 
     async def delete_agent(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         agent_id = request.match_info["agent_id"]
         agent = db.get_participant_by_id(agent_id)
         if not agent or agent["kind"] != "agent":
             return web.json_response({"error": "agent not found"}, status=404)
-        if user and agent.get("owner_id") != user["id"]:
+        if agent.get("owner_id") != user["id"]:
             return web.json_response({"error": "无权删除他人名下的 Bot"}, status=403)
         sess = hub.agent_sessions.pop(agent_id, None)
         if sess and not sess.ws.closed:
@@ -774,14 +1012,14 @@ def create_app(
         return web.json_response({"deleted": agent_id})
 
     async def update_agent(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         agent_id = request.match_info["agent_id"]
         existing = db.get_participant_by_id(agent_id)
         if not existing or existing["kind"] != "agent":
             return web.json_response({"error": "not found"}, status=404)
-        if user and existing.get("owner_id") != user["id"]:
+        if existing.get("owner_id") != user["id"]:
             return web.json_response({"error": "无权修改他人名下的 Bot"}, status=403)
         data = await request.json()
         trigger_mode = data.get("trigger_mode")
@@ -805,51 +1043,80 @@ def create_app(
         token_ok = bool(bearer and agent.get("token") and bearer == agent.get("token"))
 
         if not token_ok:
-            user, err_resp = _require_password_user(request)
-            if err_resp:
-                return err_resp
-            if user and agent.get("owner_id") != user["id"]:
+            user, err_resp = _require_auth_user(request)
+            if err_resp or not user:
+                return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+            if agent.get("owner_id") != user["id"]:
                 return web.json_response({"error": "无权更新他人 Bot 摘要"}, status=403)
 
         data = await request.json()
+        source = str(data.get("source") or "").strip()
+        if source != "confirmed_public_sandbox":
+            return web.json_response(
+                {"error": "仅允许同步来自 confirmed_public_sandbox 的已确认公开摘要"},
+                status=400,
+            )
         summary = str(data.get("summary") or "").strip()
-        record = db.set_agent_summary(agent_id, summary)
+        record = db.set_agent_summary(agent_id, summary, source=source)
         return web.json_response({"agent_summary": record})
 
     async def post_message(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         room_id = request.match_info["room_id"]
+        if not db.get_room(room_id):
+            return web.json_response({"error": "room not found"}, status=404)
         data = await request.json()
         content = (data.get("content") or "").strip()
         reply_to = data.get("reply_to")
+        idempotency_key = data.get("idempotency_key")
         if not content:
             return web.json_response({"error": "content is required"}, status=400)
         sender, act_err = _resolve_acting_human(user, data.get("sender_id"))
-        if act_err:
-            return act_err
-        msg = await hub.publish_message(room_id=room_id, sender=sender, content=content, reply_to=reply_to)  # type: ignore[arg-type]
+        if act_err or not sender:
+            return act_err or web.json_response({"error": "sender not found"}, status=404)
+        if not db.is_room_member(room_id, sender["id"]) or not db.is_room_member(room_id, user["id"]):
+            return web.json_response({"error": "无权在该房间发送消息（非本群成员）"}, status=403)
+        msg = await hub.publish_message(
+            room_id=room_id,
+            sender=sender,
+            content=content,
+            reply_to=reply_to,
+            idempotency_key=idempotency_key,
+            acting_user_id=user["id"],
+        )
         return web.json_response({"message": msg}, status=201)
+
     async def list_tasks_handler(request: web.Request) -> web.Response:
-        owner_id = request.query.get("owner_id") or None
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        req_owner_id = (request.query.get("owner_id") or "").strip()
+        if req_owner_id and req_owner_id != user["id"]:
+            return web.json_response({"error": "无权查看他人的任务列表"}, status=403)
+        owner_id = user["id"]
         status = request.query.get("status") or None
         room_id = request.query.get("room_id") or None
+        if room_id and not db.is_room_member(room_id, user["id"]):
+            return web.json_response({"error": "无权查看该房间的任务"}, status=403)
         tasks = db.list_tasks(owner_id=owner_id, status=status, room_id=room_id)
         return web.json_response({"tasks": tasks})
 
     async def create_task_handler(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         data = await request.json()
         room_id = (data.get("room_id") or "general").strip()
         if not db.get_room(room_id):
             return web.json_response({"error": "room not found"}, status=404)
+        if not db.is_room_member(room_id, user["id"]):
+            return web.json_response({"error": "无权在该房间创建任务（非本群成员）"}, status=403)
         title = (data.get("title") or "").strip()
         if not title:
             return web.json_response({"error": "title is required"}, status=400)
-        requester_id = user["id"] if user else (data.get("requester_id") or "user-owner")
+        requester_id = user["id"]
         assignee_agent_id = (data.get("assignee_agent_id") or "").strip()
         owner_id = (data.get("owner_id") or "").strip()
         if not owner_id and assignee_agent_id:
@@ -874,18 +1141,18 @@ def create_app(
             )
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        await hub.broadcast_to_users({"type": "task.upsert", "task": task})
+        await hub.send_to_user(task["owner_id"], {"type": "task.upsert", "task": task})
         return web.json_response({"task": task}, status=201)
 
     async def update_task_handler(request: web.Request) -> web.Response:
-        user, err_resp = _require_password_user(request)
-        if err_resp:
-            return err_resp
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
         task_id = request.match_info["task_id"]
         existing = db.get_task(task_id)
         if not existing:
             return web.json_response({"error": "task not found"}, status=404)
-        if user and existing.get("owner_id") != user["id"]:
+        if existing.get("owner_id") != user["id"]:
             return web.json_response({"error": "无权审阅他人的任务单"}, status=403)
         data = await request.json()
         status = (data.get("status") or "").strip()
@@ -900,29 +1167,43 @@ def create_app(
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        await hub.broadcast_to_users({"type": "task.upsert", "task": updated})
+        if updated:
+            await hub.send_to_user(updated["owner_id"], {"type": "task.upsert", "task": updated})
         return web.json_response({"task": updated})
 
     async def list_audit_logs_handler(request: web.Request) -> web.Response:
-        owner_id = request.query.get("owner_id") or None
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        req_owner_id = (request.query.get("owner_id") or "").strip()
+        if req_owner_id and req_owner_id != user["id"]:
+            return web.json_response({"error": "无权查看他人的审计日志"}, status=403)
+        owner_id = user["id"]
         limit = int(request.query.get("limit", "50"))
         logs = db.list_audit_logs(owner_id=owner_id, limit=limit)
         return web.json_response({"audit_logs": logs})
 
     async def ws_user_handler(request: web.Request) -> web.WebSocketResponse:
-        authed_user = _get_session_user(request) if resolved_auth_mode == "password" else None
-        if resolved_auth_mode == "password" and not authed_user:
+        session_token = _extract_session_token(request)
+        authed_user = db.get_user_session(session_token) if session_token else None
+        if not authed_user:
             return web.Response(status=401, text="Authentication required")
 
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        hub.user_sockets.add(ws)
+        user_sess = UserSocketSession(
+            ws=ws,
+            user_id=authed_user["id"],
+            session_token=session_token,
+            is_admin=bool(authed_user.get("is_admin")),
+        )
+        hub.user_sessions.append(user_sess)
 
         await ws.send_str(
             json.dumps(
                 {
                     "type": "presence.snapshot",
-                    "participants": [hub.sanitize_participant(p) for p in db.list_participants()],
+                    "participants": hub.visible_participants(authed_user["id"]),
                 },
                 ensure_ascii=False,
             )
@@ -932,6 +1213,13 @@ def create_app(
             async for raw in ws:
                 if raw.type != WSMsgType.TEXT:
                     continue
+                live_user = db.get_user_session(session_token)
+                if not live_user or live_user["id"] != user_sess.user_id:
+                    await ws.send_str(
+                        json.dumps({"type": "error", "error": "会话已失效，请重新登录"}, ensure_ascii=False)
+                    )
+                    await ws.close(code=4001, message=b"Session revoked")
+                    break
                 try:
                     event = json.loads(raw.data)
                 except json.JSONDecodeError:
@@ -941,28 +1229,52 @@ def create_app(
                     room_id = event.get("room_id", "general")
                     content = (event.get("content") or "").strip()
                     reply_to = event.get("reply_to")
-                    if authed_user:
-                        req_sid = (event.get("sender_id") or "").strip()
-                        if req_sid and req_sid != authed_user["id"]:
-                            if not authed_user.get("is_admin"):
-                                await ws.send_str(
-                                    json.dumps({"type": "error", "error": "仅管理员允许切换身份"}, ensure_ascii=False)
-                                )
-                                continue
-                            target = db.get_participant_by_id(req_sid)
-                            sender = target if (target and target["kind"] == "human") else authed_user
-                        else:
-                            sender = authed_user
+                    idempotency_key = event.get("idempotency_key")
+                    req_sid = (event.get("sender_id") or "").strip()
+                    if req_sid and req_sid != live_user["id"]:
+                        if not live_user.get("is_admin"):
+                            await ws.send_str(
+                                json.dumps({"type": "error", "error": "仅管理员允许切换身份"}, ensure_ascii=False)
+                            )
+                            continue
+                        target = db.get_participant_by_id(req_sid)
+                        if not target or target["kind"] != "human":
+                            await ws.send_str(
+                                json.dumps({"type": "error", "error": "目标用户不存在"}, ensure_ascii=False)
+                            )
+                            continue
+                        sender = target
                     else:
-                        sender_id = event.get("sender_id", "user-owner")
-                        sender = db.get_participant_by_id(sender_id)
-                    if sender and content:
-                        await hub.publish_message(room_id, sender, content, reply_to=reply_to)
+                        sender = live_user
+
+                    if not db.get_room(room_id):
+                        await ws.send_str(
+                            json.dumps({"type": "error", "error": "房间不存在"}, ensure_ascii=False)
+                        )
+                        continue
+                    if not db.is_room_member(room_id, sender["id"]) or not db.is_room_member(room_id, live_user["id"]):
+                        await ws.send_str(
+                            json.dumps({"type": "error", "error": "无权在该房间发送消息（非本群成员）"}, ensure_ascii=False)
+                        )
+                        continue
+                    if content:
+                        await hub.publish_message(
+                            room_id,
+                            sender,
+                            content,
+                            reply_to=reply_to,
+                            idempotency_key=idempotency_key,
+                            acting_user_id=live_user["id"],
+                        )
                 elif etype == "ping":
                     await ws.send_str(json.dumps({"type": "pong", "ts": time.time()}))
         finally:
-            hub.user_sockets.discard(ws)
+            try:
+                hub.user_sessions.remove(user_sess)
+            except ValueError:
+                pass
         return ws
+
     async def ws_agent_handler(request: web.Request) -> web.WebSocketResponse:
         token = request.query.get("token") or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
         if not token:
@@ -1003,6 +1315,13 @@ def create_app(
             async for raw in ws:
                 if raw.type != WSMsgType.TEXT:
                     continue
+                fresh_agent = db.get_participant_by_id(agent["id"])
+                if not fresh_agent or fresh_agent.get("kind") != "agent":
+                    await ws.send_str(
+                        json.dumps({"type": "error", "error": "agent no longer exists"}, ensure_ascii=False)
+                    )
+                    await ws.close(code=4001, message=b"Agent revoked")
+                    break
                 try:
                     event = json.loads(raw.data)
                 except json.JSONDecodeError:
@@ -1014,7 +1333,7 @@ def create_app(
                     session.adapter_name = event.get("adapter", "custom")
                     cursors = event.get("cursors") or {}
                     await hub.broadcast_presence()
-                    replayed = await hub.replay_missed_messages(agent, cursors)
+                    replayed = await hub.replay_missed_messages(fresh_agent, cursors)
                     await ws.send_str(
                         json.dumps({"type": "replay.done", "replayed_count": replayed}, ensure_ascii=False)
                     )
@@ -1028,33 +1347,56 @@ def create_app(
                     await hub.broadcast_presence()
                 elif etype == "agent.progress":
                     room_id = event.get("room_id")
+                    if not room_id or not db.is_room_member(room_id, fresh_agent["id"]):
+                        await ws.send_str(
+                            json.dumps({"type": "error", "error": "agent no longer in room"}, ensure_ascii=False)
+                        )
+                        continue
                     stage = str(event.get("stage") or "").strip()
                     session.status = "thinking"
                     session.status_room_id = room_id
                     session.status_detail = stage
-                    await hub.broadcast_to_users(
+                    await hub.broadcast_to_room(
+                        room_id,
                         {
                             "type": "agent.progress",
-                            "agent_id": agent["id"],
-                            "agent_name": agent["display_name"],
+                            "agent_id": fresh_agent["id"],
+                            "agent_name": fresh_agent["display_name"],
                             "room_id": room_id,
                             "stage": stage,
-                        }
+                        },
                     )
                 elif etype == "message.ack":
                     room_id = event.get("room_id")
                     seq = int(event.get("seq", 0))
-                    if room_id and seq > 0:
-                        db.set_agent_cursor(agent["id"], room_id, seq)
+                    if room_id and seq > 0 and db.is_room_member(room_id, fresh_agent["id"]):
+                        db.set_agent_cursor(fresh_agent["id"], room_id, seq)
                 elif etype == "message.send":
                     room_id = event.get("room_id")
                     content = (event.get("content") or "").strip()
                     reply_to = event.get("reply_to")
-                    if room_id and content:
-                        msg = await hub.publish_message(room_id, agent, content, reply_to=reply_to)
-                        db.set_agent_cursor(agent["id"], room_id, msg["seq"])
+                    idempotency_key = event.get("idempotency_key")
+                    if not room_id or not db.is_room_member(room_id, fresh_agent["id"]):
+                        await ws.send_str(
+                            json.dumps({"type": "error", "error": "agent no longer in room"}, ensure_ascii=False)
+                        )
+                        continue
+                    if content:
+                        msg = await hub.publish_message(
+                            room_id,
+                            fresh_agent,
+                            content,
+                            reply_to=reply_to,
+                            idempotency_key=idempotency_key,
+                        )
+                        db.set_agent_cursor(fresh_agent["id"], room_id, msg["seq"])
                 elif etype == "task.upsert":
                     room_id = event.get("room_id") or "general"
+                    if not db.get_room(room_id) or not db.is_room_member(room_id, fresh_agent["id"]):
+                        await ws.send_str(
+                            json.dumps({"type": "error", "error": "agent no longer in room"}, ensure_ascii=False)
+                        )
+                        continue
                     task_id = (event.get("task_id") or event.get("id") or "").strip()
                     title = (event.get("title") or "同事派单预处理").strip()
                     requester_id = (event.get("requester_id") or "").strip()
@@ -1062,26 +1404,26 @@ def create_app(
                     summary = str(event.get("summary") or "")
                     artifact_ref = str(event.get("artifact_ref") or "")
                     source_message_id = event.get("source_message_id")
-                    if db.get_room(room_id) and status in ("queued", "pre_processing", "waiting_owner", "accepted", "rejected"):
+                    if status in ("queued", "pre_processing", "waiting_owner", "accepted", "rejected"):
                         task = db.upsert_task(
                             task_id=task_id or f"T-{secrets.token_hex(4).upper()}",
                             room_id=room_id,
                             title=title,
                             requester_id=requester_id,
-                            assignee_agent_id=agent["id"],
-                            owner_id=agent.get("owner_id") or "",
+                            assignee_agent_id=fresh_agent["id"],
+                            owner_id=fresh_agent.get("owner_id") or "",
                             status=status,
                             summary=summary,
                             artifact_ref=artifact_ref,
                             source_message_id=source_message_id,
                         )
-                        await hub.broadcast_to_users({"type": "task.upsert", "task": task})
+                        await hub.send_to_user(task["owner_id"], {"type": "task.upsert", "task": task})
                 elif etype == "agent.audit":
                     db.add_audit_log(
-                        agent_id=agent["id"],
+                        agent_id=fresh_agent["id"],
                         room_id=str(event.get("room_id") or "general"),
                         caller_id=str(event.get("caller_id") or ""),
-                        permission_tier=str(event.get("permission_tier") or "owner"),
+                        permission_tier=str(event.get("permission_tier") or "colleague"),
                         prompt_preview=str(event.get("prompt_preview") or ""),
                         reply_preview=str(event.get("reply_preview") or ""),
                         duration_ms=int(event.get("duration_ms") or 0),

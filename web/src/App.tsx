@@ -153,11 +153,16 @@ export function App() {
   }, []);
 
   const openTodoBoard = useCallback(() => {
+    const { authMode: mode, currentUser: user } = stateRef.current;
+    if (mode === "password" && !user) {
+      showToast("请先登录", "登录 AgentHub 后才能打开团队看板");
+      return;
+    }
     if (!isTodoBoardUrl()) {
       window.history.pushState({ todoOpen: true }, "", "/board");
     }
     setTodoOpen(true);
-  }, []);
+  }, [showToast]);
 
   const closeTodoBoard = useCallback(() => {
     if (isTodoBoardUrl()) {
@@ -699,7 +704,7 @@ export function App() {
         onCreated={selectRoom}
       />
 
-      {todoOpen && (
+      {todoOpen && (authMode !== "password" || currentUser) && (
         <div className="todo-overlay" role="dialog" aria-modal="true" aria-label="Team Todo 协作看板">
           <div className="todo-overlay-bar">
             <div className="todo-overlay-left">

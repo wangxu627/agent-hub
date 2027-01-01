@@ -495,6 +495,46 @@
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  function showLoginRequiredBanner() {
+    let banner = document.getElementById('todo-login-required');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'todo-login-required';
+      banner.setAttribute('role', 'status');
+      banner.textContent = '请先登录 AgentHub 后刷新访问看板';
+      banner.style.cssText =
+        'background:#7f1d1d;color:#fff;padding:10px 16px;text-align:center;font-weight:600;';
+      const shell = document.querySelector('.app-shell');
+      if (shell) shell.insertBefore(banner, shell.firstChild);
+      else document.body.insertBefore(banner, document.body.firstChild);
+    }
+  }
+
+  function lockOperatorLabel(name) {
+    const label = String(name || '').trim();
+    if (!label) return;
+    state.operator = label;
+    const sw = document.querySelector('.operator-switch');
+    if (!sw) return;
+    sw.innerHTML =
+      `<span class="operator-label">当前操作人：</span>` +
+      `<span class="op-btn active">${escapeHtml(label)}</span>`;
+  }
+
+  async function syncOperatorFromSession() {
+    try {
+      const res = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return false;
+      const data = await res.json();
+      const name = data && data.user && (data.user.display_name || data.user.handle);
+      if (!name) return false;
+      lockOperatorLabel(name);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function showToast(msg, type = 'info') {
     const div = document.createElement('div');
     div.className = `toast toast-${type}`;
@@ -557,6 +597,12 @@
           body: body ? JSON.stringify(body) : undefined,
         });
         const payload = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+          showLoginRequiredBanner();
+          const synced = await syncOperatorFromSession();
+          if (!synced) lockOperatorLabel('未登录');
+          throw new Error(payload.error || '请先登录 AgentHub 后刷新访问看板');
+        }
         if (!res.ok) {
           if (payload.state) {
             state.data = payload.state;
@@ -907,9 +953,20 @@
     }
     if (state.mode === 'server') {
       try {
-        const res = await fetch(resolveApiUrl('/api/state'), { cache: 'no-store' });
+        const res = await fetch(resolveApiUrl('/api/state'), {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        });
+        if (res.status === 401) {
+          showLoginRequiredBanner();
+          const synced = await syncOperatorFromSession();
+          if (!synced) lockOperatorLabel('未登录');
+          updateSyncBadge(false, '未登录');
+          return;
+        }
         if (!res.ok) throw new Error('Server unavailable');
         state.data = await res.json();
+        await syncOperatorFromSession();
         updateSyncBadge(true, '已持久化 · 实时同步');
         connectSSE();
         renderAll();

@@ -102,14 +102,15 @@ def test_team_todo_static_security_and_agent_discovery(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_team_todo_agent_workflow_images_priority_and_concurrency(tmp_path: Path) -> None:
+def test_team_todo_agent_workflow_images_priority_and_concurrency(tmp_path: Path, monkeypatch) -> None:
     async def run() -> None:
+        monkeypatch.setenv("TEAM_TODO_API_TOKEN", "test-todo-token")
         db_path = tmp_path / "hub.db"
         todo_path = tmp_path / "team_todo.json"
         app = create_app(db_path=str(db_path), auth_mode="none", todo_data_path=str(todo_path))
 
         async with TestServer(app) as server:
-            client = TestClient(server)
+            client = TestClient(server, headers={"Authorization": "Bearer test-todo-token"})
             await client.start_server()
             try:
                 # 1. Create tasks: low, high (targetAgent=codex), medium with screenshot, non-agentReady
@@ -416,14 +417,15 @@ def test_team_todo_optional_token_and_cli(tmp_path: Path, monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_team_todo_attachments_multipart_inline_cli_and_cleanup(tmp_path: Path) -> None:
+def test_team_todo_attachments_multipart_inline_cli_and_cleanup(tmp_path: Path, monkeypatch) -> None:
     async def run() -> None:
+        monkeypatch.setenv("TEAM_TODO_API_TOKEN", "test-todo-token")
         db_path = tmp_path / "hub.db"
         todo_path = tmp_path / "team_todo.json"
         app = create_app(db_path=str(db_path), auth_mode="none", todo_data_path=str(todo_path))
 
         async with TestServer(app) as server:
-            client = TestClient(server)
+            client = TestClient(server, headers={"Authorization": "Bearer test-todo-token"})
             await client.start_server()
             try:
                 # 1. Multipart upload with .txt, .md, .html, and binary .bin
@@ -632,8 +634,9 @@ def test_team_todo_attachments_multipart_inline_cli_and_cleanup(tmp_path: Path) 
     asyncio.run(run())
 
 
-def test_team_todo_task_type_defaults_bug_filter_patch_and_cli(tmp_path: Path, capsys) -> None:
+def test_team_todo_task_type_defaults_bug_filter_patch_and_cli(tmp_path: Path, capsys, monkeypatch) -> None:
     async def run() -> None:
+        monkeypatch.setenv("TEAM_TODO_API_TOKEN", "test-todo-token")
         db_path = tmp_path / "hub.db"
         todo_path = tmp_path / "team_todo.json"
         # Legacy record without a type field must normalize to "task"
@@ -652,7 +655,7 @@ def test_team_todo_task_type_defaults_bug_filter_patch_and_cli(tmp_path: Path, c
 
         async with TestServer(app) as server:
             base_url = str(server.make_url("/todo"))
-            client = TestClient(server)
+            client = TestClient(server, headers={"Authorization": "Bearer test-todo-token"})
             await client.start_server()
             try:
                 r_legacy = await client.get("/todo/api/tasks/legacy-1")
