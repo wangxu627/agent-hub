@@ -8,7 +8,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .adapters import (
     AGENT_COLLECTOR_CLASSES,
@@ -26,8 +26,10 @@ from .config import (
 )
 from .models import ActivityEvent, DigestReport
 from .scanner import Scanner, print_scan
+from .privacy import load_user_privacy_rules
 from .state_store import CollectorStateStore
 from .summarizer import CollectorSummarizer
+from ..public_sandbox import PublicSandboxManager
 
 
 class CollectorEngine:
@@ -148,6 +150,30 @@ class CollectorEngine:
         digest = self.summarizer.summarize_date(target_date=target_date, use_llm=use_llm)
         return col_res, digest
 
+    def curate_draft_from_digest(
+        self,
+        digest: DigestReport,
+        target_date: Optional[str] = None,
+    ) -> Path:
+        """Generate an owner-review draft in drafts/ ONLY (never writes published/)."""
+        date_str = target_date or digest.period_key
+        manager = PublicSandboxManager(
+            self.config.public_sandbox_dir,
+            privacy_file=self.config.privacy_file,
+        )
+        rules = load_user_privacy_rules(self.config.privacy_file)
+        body = (digest.public_markdown or "").strip()
+        content = (
+            f"# 公开沙盒待审草稿 - {date_str}\n\n"
+            "> 来源：Collector 自动策展（仅写入 drafts/，未经本人确认不会对同事可见）\n\n"
+            f"{body}\n"
+        )
+        return manager.create_draft_from_markdown(
+            f"{date_str}.md",
+            content,
+            privacy_rules=rules,
+        )
+
     def run_daemon(self) -> None:
         collect_sec = max(60, self.config.collect_interval_minutes * 60)
         summarize_sec = max(300, self.config.summarize_interval_minutes * 60)
@@ -175,6 +201,14 @@ class CollectorEngine:
                         f"[CollectorDaemon] Refreshed digest {digest.period_key} ({digest.event_count} events)",
                         flush=True,
                     )
+                    try:
+                        draft_path = self.curate_draft_from_digest(digest)
+                        print(
+                            f"[CollectorDaemon] Updated pending draft {draft_path} (drafts only; owner confirmation required)",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"[CollectorDaemon] Draft curation warning: {exc}", flush=True)
                 time.sleep(15)
         except KeyboardInterrupt:
             print("\n[CollectorDaemon] Stopped by user.", flush=True)
@@ -197,6 +231,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--days", type=int, default=None, help="回溯天数")
     parser.add_argument("--cli-tool", default=None, help="覆盖默认汇总/问答 CLI（默认 omp）")
     parser.add_argument("--model", default=None, help="覆盖模型（默认 dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017）")
+    parser.add_argument("--curate-draft", action="store_true", help="基于当日汇报生成待本人确认的公开沙盒草稿（仅写入 drafts/）")
+    parser.add_argument("--date", default=None, help="配合 --curate-draft 指定日期 YYYY-MM-DD（默认今天）")
     parser.add_argument("--gui", action="store_true", help="启动桌面控制台界面")
     args = parser.parse_args(argv)
 
@@ -233,6 +269,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.note:
         ev = append_quick_note(engine.store, args.note, project_name=args.project)
         print(f"[QuickNote] 已记录到 {ev.project_name}: {ev.summary}")
+        return 0
+
+    if args.curate_draft:
+        date_str = args.date or datetime.date.today().strftime("%Y-%m-%d")
+        digest = engine.store.get_digest("daily", date_str)
+        if digest is None:
+            digest = engine.summarizer.summarize_date(target_date=date_str, use_llm=False)
+        try:
+            draft_path = engine.curate_draft_from_digest(digest, target_date=date_str)
+        except Exception as exc:
+            print(f"生成公开沙盒草稿失败: {exc}", file=sys.stderr)
+            return 1
+        print(f"已生成公开沙盒待审草稿（仅 drafts/，同事不可见）: {draft_path}")
+        print("请审阅后执行本人确认发布命令:")
+        print(f"  uv run python -m daemon.public_sandbox show-draft {draft_path.name}")
+        print(f"  uv run python -m daemon.public_sandbox publish {draft_path.name}")
         return 0
 
     if args.ask:

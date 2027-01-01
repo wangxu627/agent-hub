@@ -140,7 +140,7 @@ class GitCollector(BaseCollector):
                                     f"Author: {aname}\nRefs: {refs}\nCommit: {chash}\n{diff_stat[:800]}"
                                 ),
                                 tool_actions=[f"git:commit:{short_h}"],
-                                visibility="public",
+                                visibility="private",
                                 raw_ref=wt_norm,
                                 created_at=time.time(),
                             )
@@ -175,7 +175,7 @@ class GitCollector(BaseCollector):
                             ),
                             details=redact_sensitive_text("\n".join(changed[:40])),
                             tool_actions=[f"git:wip:{branch_name}"],
-                            visibility="public",
+                            visibility="private",
                             raw_ref=wt_norm,
                             created_at=now,
                         )

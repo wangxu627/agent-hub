@@ -78,9 +78,13 @@ class CollectorConsoleApp:
         self.report_mode_var = tk.StringVar(value="daily_public")
         self.note_text_var = tk.StringVar()
         self.note_proj_var = tk.StringVar(value="随手记")
-        self.note_vis_var = tk.StringVar(value="public")
+        self.note_vis_var = tk.StringVar(value="private")
         self.qa_question_var = tk.StringVar()
         self.qa_scope_var = tk.StringVar(value="owner")
+
+        # Public sandbox controls
+        self.sandbox_name_var = tk.StringVar(value="overview.md")
+        self._sandbox_selection: Optional[tuple[str, str]] = None
 
         # Background periodic loop state
         self._daemon_stop = threading.Event()
@@ -91,6 +95,7 @@ class CollectorConsoleApp:
         self.root.after(100, self._poll_queue)
         self.start_scan()
         self.refresh_report_view()
+        self.refresh_sandbox_list()
 
     def _build_style(self) -> None:
         self.root.configure(bg=BG)
@@ -144,13 +149,16 @@ class CollectorConsoleApp:
         self.tab_connect = ttk.Frame(self.nb)
         self.tab_reports = ttk.Frame(self.nb)
         self.tab_qa = ttk.Frame(self.nb)
+        self.tab_sandbox = ttk.Frame(self.nb)
         self.nb.add(self.tab_connect, text="  1. 扫描与一键连接  ")
         self.nb.add(self.tab_reports, text="  2. 汇报与项目卡  ")
         self.nb.add(self.tab_qa, text="  3. 本地问答测试  ")
+        self.nb.add(self.tab_sandbox, text="  4. 公开沙盒发布  ")
 
         self._build_connect_tab()
         self._build_reports_tab()
         self._build_qa_tab()
+        self._build_sandbox_tab()
 
         # Bottom status bar
         bar = ttk.Frame(self.root, padding=(18, 4, 18, 10))
@@ -262,7 +270,7 @@ class CollectorConsoleApp:
         ttk.Label(qbar, text="项目:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
         ttk.Entry(qbar, textvariable=self.note_proj_var, width=16).pack(side="left", padx=(0, 8))
         ttk.Combobox(
-            qbar, textvariable=self.note_vis_var, values=["public", "private"], width=8, state="readonly"
+            qbar, textvariable=self.note_vis_var, values=["private", "public"], width=8, state="readonly"
         ).pack(side="left", padx=(0, 8))
         ttk.Button(qbar, text="记入账本", style="Accent.TButton", command=self.add_quick_note).pack(side="left")
 
@@ -298,7 +306,7 @@ class CollectorConsoleApp:
         ttk.Radiobutton(bar, text="本人视角 (全部)", value="owner", variable=self.qa_scope_var).pack(
             side="left", padx=(0, 8)
         )
-        ttk.Radiobutton(bar, text="同事视角 (仅 Public)", value="colleague", variable=self.qa_scope_var).pack(
+        ttk.Radiobutton(bar, text="同事视角 (仅公开沙盒)", value="colleague", variable=self.qa_scope_var).pack(
             side="left", padx=(0, 12)
         )
         ttk.Button(bar, text="发送提问", style="Accent.TButton", command=self.ask_question_async).pack(side="left")
@@ -314,6 +322,156 @@ class CollectorConsoleApp:
             "  • agent-hub 目前进展和最新结论是什么？\n"
             "  • 切换到「同事视角」可模拟 AgentHub 群聊里同事 @你的Bot 时的隔离回复效果。\n",
         )
+
+    def _build_sandbox_tab(self) -> None:
+        bar = ttk.Frame(self.tab_sandbox, padding=(10, 10, 10, 8))
+        bar.pack(fill="x")
+        ttk.Label(bar, text="公开文档名:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Entry(bar, textvariable=self.sandbox_name_var, width=28).pack(side="left", padx=(0, 10))
+        ttk.Button(
+            bar,
+            text="脱敏检查并确认发布到公开沙盒",
+            style="Accent.TButton",
+            command=self.publish_sandbox_document,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            bar, text="撤下此公开文档", command=self.revoke_sandbox_document
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="刷新列表", command=self.refresh_sandbox_list).pack(side="left")
+
+        body = ttk.Frame(self.tab_sandbox, padding=(10, 0, 10, 10))
+        body.pack(fill="both", expand=True)
+
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="y", padx=(0, 10))
+        self.sandbox_tree = ttk.Treeview(
+            left,
+            columns=("kind", "name"),
+            show="headings",
+            selectmode="browse",
+            height=24,
+        )
+        self.sandbox_tree.heading("kind", text="类别")
+        self.sandbox_tree.heading("name", text="名称")
+        self.sandbox_tree.column("kind", width=120, anchor="w")
+        self.sandbox_tree.column("name", width=210, anchor="w")
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.sandbox_tree.yview)
+        self.sandbox_tree.configure(yscrollcommand=sb.set)
+        self.sandbox_tree.pack(side="left", fill="y")
+        sb.pack(side="left", fill="y")
+        self.sandbox_tree.bind("<<TreeviewSelect>>", lambda _e: self.on_sandbox_select())
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True)
+        ttk.Label(
+            right,
+            text="Markdown 编辑器（选中左侧草稿/公开文档/规则，或直接粘贴周报与项目 FAQ 后点击发布）",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        self.sandbox_editor = tk.Text(
+            right,
+            bg=PANEL,
+            fg=FG,
+            insertbackground=FG,
+            font=FONT,
+            relief="flat",
+            wrap="word",
+            padx=10,
+            pady=10,
+        )
+        self.sandbox_editor.pack(fill="both", expand=True)
+
+    def _sandbox_manager(self):
+        from ..public_sandbox import PublicSandboxManager
+
+        return PublicSandboxManager(
+            self.config.public_sandbox_dir,
+            privacy_file=self.config.privacy_file,
+        )
+
+    def refresh_sandbox_list(self) -> None:
+        if not hasattr(self, "sandbox_tree"):
+            return
+        self.sandbox_tree.delete(*self.sandbox_tree.get_children())
+        try:
+            mgr = self._sandbox_manager()
+        except Exception as exc:
+            self.status_text.set(f"公开沙盒初始化失败: {exc}")
+            return
+        for name in mgr.list_drafts():
+            self.sandbox_tree.insert("", "end", iid=f"draft:{name}", values=("待确认草稿", name))
+        for name in mgr.list_published():
+            self.sandbox_tree.insert("", "end", iid=f"published:{name}", values=("已公开内容", name))
+        self.sandbox_tree.insert("", "end", iid="policy:policy.md", values=("策展规则", "policy.md"))
+
+    def on_sandbox_select(self) -> None:
+        sel = self.sandbox_tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        try:
+            kind, name = iid.split(":", 1)
+        except ValueError:
+            return
+        self._sandbox_selection = (kind, name)
+        mgr = self._sandbox_manager()
+        content = ""
+        try:
+            if kind == "draft":
+                content = mgr.read_draft(name)
+            elif kind == "published":
+                p = mgr.published_dir / name
+                if p.is_file():
+                    content = p.read_text(encoding="utf-8", errors="replace")
+            else:
+                if mgr.policy_path.is_file():
+                    content = mgr.policy_path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            self.status_text.set(f"读取公开沙盒失败: {exc}")
+            return
+        self.sandbox_name_var.set(name)
+        self.sandbox_editor.delete("1.0", "end")
+        self.sandbox_editor.insert("1.0", content)
+
+    def publish_sandbox_document(self) -> None:
+        name = self.sandbox_name_var.get().strip() or "overview.md"
+        content = self.sandbox_editor.get("1.0", "end").rstrip() + "\n"
+        mgr = self._sandbox_manager()
+        sel = self._sandbox_selection
+        source = "draft_confirm" if sel and sel[0] == "draft" else "manual"
+        try:
+            _clean, warnings = mgr.sanitize_public_text(content)
+            target = mgr.write_public(name, content, source=source)
+        except Exception as exc:
+            messagebox.showerror("发布失败", str(exc), parent=self.root)
+            return
+        self.refresh_sandbox_list()
+        self.status_text.set(f"已确认发布到公开沙盒: {target}")
+        note = "\n".join(f"- {w}" for w in warnings) if warnings else "未发现硬规则风险提示。"
+        messagebox.showinfo(
+            "已发布到公开沙盒",
+            f"已脱敏并写入：\n{target}\n\n硬规则扫描：\n{note}",
+            parent=self.root,
+        )
+
+    def revoke_sandbox_document(self) -> None:
+        sel = self._sandbox_selection
+        name = ""
+        if sel and sel[0] == "published":
+            name = sel[1]
+        if not name:
+            name = self.sandbox_name_var.get().strip()
+        if not name:
+            messagebox.showinfo("提示", "请先选中一份已公开文档，或填写要撤下的文档名。", parent=self.root)
+            return
+        mgr = self._sandbox_manager()
+        removed = mgr.revoke(name)
+        self.refresh_sandbox_list()
+        if removed:
+            self.status_text.set(f"已撤下公开文档: {name}")
+            messagebox.showinfo("已撤下", f"已从公开沙盒撤下：{name}", parent=self.root)
+        else:
+            self.status_text.set(f"未找到可撤下的公开文档: {name}")
 
     def _on_cli_change(self, _e: Any = None) -> None:
         if self.cli_tool_var.get() == "omp" and not self.model_var.get().strip():
@@ -379,6 +537,8 @@ class CollectorConsoleApp:
             role=self.config.role,
             reporting_style=self.config.reporting_style,
             denied_path_patterns=self.config.denied_path_patterns,
+            privacy_file=self.config.privacy_file,
+            public_sandbox_dir=self.config.public_sandbox_dir,
         )
         return cfg
 

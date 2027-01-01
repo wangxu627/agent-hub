@@ -178,14 +178,31 @@ def load_recent_ledger_context(
     ledger_dir: Optional[str] = None,
     lookback_days: int = 2,
     max_chars: int = 4000,
-    scope: str = "owner",
+    scope: str = "owner_private",
     query: str = "",
     collector_dir: Optional[str] = None,
+    public_sandbox_dir: Optional[str] = None,
 ) -> str:
-    if max_chars <= 0 or (not ledger_dir and not collector_dir):
+    """Load recent work context for Q&A with strict colleague/owner isolation.
+
+    - owner / owner_private: read full local ledger (L2/L1) and collector memory (L0).
+    - colleague / colleague_public (and any unknown/fail-closed value): NEVER touch
+      ledger_dir or collector_dir; only return owner-confirmed published sandbox content.
+    """
+    if max_chars <= 0:
         return ""
 
-    scope_norm = "colleague" if scope == "colleague" else "owner"
+    scope_norm = "owner_private" if scope in ("owner", "owner_private") else "colleague_public"
+    if scope_norm != "owner_private":
+        try:
+            from .public_sandbox import read_published_sandbox_context
+        except Exception:
+            return ""
+        return read_published_sandbox_context(public_sandbox_dir, max_chars=max_chars)
+
+    if not ledger_dir and not collector_dir:
+        return ""
+
     sections: List[str] = []
     daily_sections: List[str] = []
 
@@ -222,10 +239,20 @@ def load_recent_ledger_context(
                 from .collector.summarizer import CollectorSummarizer
 
                 store = CollectorStateStore(col_dir)
-                summarizer = CollectorSummarizer(store, CollectorConfig(data_dir=str(col_dir)))
+                summarizer = CollectorSummarizer(
+                    store,
+                    CollectorConfig(
+                        data_dir=str(col_dir),
+                        public_sandbox_dir=(
+                            str(public_sandbox_dir)
+                            if public_sandbox_dir
+                            else "~/.agenthub/public_sandbox"
+                        ),
+                    ),
+                )
                 bundle, _ = summarizer.build_context_bundle(
                     question=query,
-                    scope=scope_norm,
+                    scope="owner_private",
                     days=max(1, int(lookback_days)),
                     max_chars=max(1000, max_chars - 400),
                 )
@@ -248,8 +275,10 @@ def load_recent_ledger_context(
 
     if len(combined) > max_chars:
         suffix = "\n...(ledger truncated)"
-        keep = max(0, max_chars - len(suffix))
-        combined = combined[:keep].rstrip() + suffix
+        if max_chars <= len(suffix):
+            combined = combined[:max_chars]
+        else:
+            combined = combined[: max_chars - len(suffix)].rstrip() + suffix
     return combined
 
 

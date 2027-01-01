@@ -6,7 +6,7 @@ import fnmatch
 import os
 import re
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 INTERNAL_SENTINEL = "[AGENTHUB_COLLECTOR_INTERNAL]"
 DEFAULT_COLLECTOR_DIR = Path.home() / ".agenthub" / "collector"
@@ -83,35 +83,134 @@ _TRIVIAL_PROMPTS = {
     "/compact",
 }
 
-_PRIVATE_KEYWORDS = (
-    "salary",
-    "payroll",
-    "hr ",
-    "绩效",
-    "薪资",
-    "工资",
-    "吐槽",
-    "面试",
-    "简历",
-    "resume",
+# Only generic secret categories remain hard-coded in the shared repository.
+# All personal keywords, aliases, hard-block terms, and path exclusions belong in
+# the local-only ~/.agenthub/privacy.yaml (loaded via load_user_privacy_rules).
+_GENERIC_PRIVATE_KEYWORDS = (
     "password",
     "credential",
     "private key",
-    "mini4k",
-    "电影更新",
-    "定期存款",
-    "持仓",
-    "holdings",
-    "portfolio-monitor",
-    "nas-holdings",
-    "美股",
-    "a股",
-    "股票",
-    "基金",
-    "理财",
-    "炒股",
-    "个人资产",
+    "secret",
 )
+
+DEFAULT_PRIVACY_FILE = Path.home() / ".agenthub" / "privacy.yaml"
+
+_POSIX_LOCAL_PATH_RE = re.compile(
+    r"(?<![\w.~:/])/(?:Users|home|root|private|var|tmp|opt|mnt|Volumes|srv|data|etc|Library|Applications|Desktop|Documents|Downloads)(?:/[^\s\"'`<>|)\]]+)+"
+)
+_WIN_LOCAL_PATH_RE = re.compile(
+    r"(?i)(?<![\w])[A-Za-z]:\\(?:[^\\\s\"'`<>|:*?]+\\?)+"
+)
+_HOME_LOCAL_PATH_RE = re.compile(r"(?<![\w])~/(?:[^\s\"'`<>|)\]]+)")
+
+
+def default_privacy_file() -> Path:
+    """Resolve the default local privacy config path dynamically (respects HOME changes)."""
+    return Path.home() / ".agenthub" / "privacy.yaml"
+
+
+def apply_alias_map(text: str, alias_map: Optional[Dict[str, str]] = None) -> str:
+    """Replace internal code names with owner-approved public aliases."""
+    if not text or not alias_map or not isinstance(alias_map, dict):
+        return text
+    out = text
+    for key in sorted(alias_map.keys(), key=lambda k: len(str(k)), reverse=True):
+        src = str(key)
+        dst = str(alias_map[key])
+        if src and src in out:
+            out = out.replace(src, dst)
+    return out
+
+
+def redact_local_paths(text: str) -> str:
+    """Erase absolute local filesystem paths (home directories, drive paths, temp paths)."""
+    if not text:
+        return text
+    out = _HOME_LOCAL_PATH_RE.sub("[LOCAL_PATH]", text)
+    out = _WIN_LOCAL_PATH_RE.sub("[LOCAL_PATH]", out)
+    out = _POSIX_LOCAL_PATH_RE.sub("[LOCAL_PATH]", out)
+    return out
+
+
+def _default_privacy_rules() -> Dict[str, Any]:
+    return {
+        "private_keywords": list(_GENERIC_PRIVATE_KEYWORDS),
+        "denied_path_patterns": list(DEFAULT_DENIED_PATH_PATTERNS),
+        "hard_block_patterns": [],
+        "hard_block_paths": [],
+        "alias_map": {},
+    }
+
+
+def load_user_privacy_rules(privacy_file: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Load local-only privacy rules from ~/.agenthub/privacy.yaml (graceful defaults if absent)."""
+    rules = _default_privacy_rules()
+    path = Path(privacy_file).expanduser() if privacy_file else default_privacy_file()
+    if not path.is_file():
+        return rules
+    try:
+        import yaml
+
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return rules
+    if not isinstance(data, dict):
+        return rules
+
+    for list_key in (
+        "private_keywords",
+        "denied_path_patterns",
+        "hard_block_patterns",
+        "hard_block_paths",
+    ):
+        raw = data.get(list_key)
+        if isinstance(raw, (list, tuple)):
+            vals = [str(x).strip() for x in raw if str(x).strip()]
+            if list_key == "denied_path_patterns" and not vals:
+                vals = list(DEFAULT_DENIED_PATH_PATTERNS)
+            rules[list_key] = vals
+
+    raw_alias = data.get("alias_map")
+    if isinstance(raw_alias, dict):
+        rules["alias_map"] = {
+            str(k): str(v) for k, v in raw_alias.items() if str(k).strip()
+        }
+    return rules
+
+
+def hard_redact_text(text: str, privacy_rules: Optional[Dict[str, Any]] = None) -> str:
+    """Apply hard outbound redaction: alias_map + credential regex + local path erasure."""
+    if not text:
+        return text
+    rules = privacy_rules if isinstance(privacy_rules, dict) else load_user_privacy_rules()
+    out = apply_alias_map(text, rules.get("alias_map") or {})
+    out = redact_sensitive_text(out)
+    out = redact_local_paths(out)
+    return out
+
+
+def scan_privacy_warnings(text: str, privacy_rules: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Return hard-block keyword/path warnings for annotating a curated draft."""
+    if not text:
+        return []
+    rules = privacy_rules if isinstance(privacy_rules, dict) else load_user_privacy_rules()
+    warnings: List[str] = []
+    low = text.lower()
+    for pat in rules.get("hard_block_patterns") or []:
+        p = str(pat).strip()
+        if p and p.lower() in low:
+            warnings.append(f"命中硬阻断词: {p}")
+    expanded = str(text)
+    for raw_path in rules.get("hard_block_paths") or []:
+        p = str(raw_path).strip()
+        if not p:
+            continue
+        candidates = {p, str(Path(p).expanduser())}
+        for cand in candidates:
+            if cand and cand.lower() in expanded.lower():
+                warnings.append(f"命中硬阻断路径: {p}")
+                break
+    return warnings
 
 
 def redact_sensitive_text(text: str) -> str:
@@ -204,11 +303,9 @@ def classify_initial_visibility(
     title: str = "",
     denied_patterns: Optional[Iterable[str]] = None,
 ) -> str:
-    """Assign initial 'public' vs 'private' visibility before LLM refinement."""
-    if is_denied_path(cwd, denied_patterns):
-        return "private"
-    combined = f"{title}\n{user_text}\n{assistant_text}".lower()
-    for kw in _PRIVATE_KEYWORDS:
-        if kw in combined:
-            return "private"
-    return "public"
+    """Default-private policy: all automatically collected L0 records start as 'private'.
+
+    Public exposure only happens through the owner-confirmed public sandbox
+    (~/.agenthub/public_sandbox/published/), never via automatic classification.
+    """
+    return "private"

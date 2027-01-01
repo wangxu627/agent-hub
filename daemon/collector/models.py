@@ -158,7 +158,7 @@ class ActivityEvent:
     summary: str
     details: str = ""
     tool_actions: list[str] = field(default_factory=list)
-    visibility: str = "public"
+    visibility: str = "private"
     raw_ref: str = ""
     summarized: bool = False
     created_at: float = 0.0
@@ -176,7 +176,7 @@ class ProjectCard:
     latest_decisions: str = ""
     blockers: str = ""
     recent_artifacts: str = ""
-    visibility: str = "public"
+    visibility: str = "private"
     last_event_at: float = 0.0
     updated_at: float = 0.0
 
