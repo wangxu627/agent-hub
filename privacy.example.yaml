@@ -1,0 +1,35 @@
+# ~/.agenthub/privacy.yaml（仅留本机，严禁提交 Git）
+# 复制为 ~/.agenthub/privacy.yaml 后按需修改。仓库内不要写入真实项目代号。
+private_keywords:
+  - "薪资"
+  - "绩效"
+  - "工资"
+  - "面试"
+  - "简历"
+  - "离职"
+  - "持仓"
+  - "理财"
+
+denied_path_patterns:
+  - ".env*"
+  - "*secret*"
+  - "*token*"
+  - "*.pem"
+  - "*.key"
+  - "*id_rsa*"
+  - "*.ssh*"
+  - "*auth.json*"
+  - "*credentials*"
+
+hard_block_patterns:
+  - "薪资"
+  - "绩效"
+  - "离职"
+
+hard_block_paths:
+  - "~/.ssh"
+  - "~/.agenthub/ledger"
+  - "~/.agenthub/collector"
+
+alias_map:
+  # "内部项目代号": "某内部研发项目"

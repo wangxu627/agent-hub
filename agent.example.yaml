@@ -1,4 +1,4 @@
-# AgentHub 个人数字替身配置示例 (复制到 agent.yaml 后按需修改)
+# AgentHub 个人工作助手配置示例 (复制到 agent.yaml 后按需修改)
 hub: "ws://127.0.0.1:8765/ws/agent"  # 局域网其他主机接入时，将 127.0.0.1 改为服务端局域网 IP（如 ws://192.168.1.100:8765/ws/agent）
 token: "agt_replace_with_your_bot_token"
 adapter: "cli"
@@ -29,8 +29,18 @@ work_ledger:
     - "."                     # Windows 示例: "C:/workspace/my-repo"
   git_author: ""              # 为空时自动读取各仓库 git config user.email
 
+public_sandbox:
+  dir: "~/.agenthub/public_sandbox"
+
+share_policy:
+  privacy_file: "~/.agenthub/privacy.yaml"
+
 permissions:
-  colleague_mode: "readonly"  # readonly | sandbox_prep | full
+  # 同事自动响应只支持 readonly_sandbox（四维受限沙箱）。
+  # 旧值 readonly 会自动映射为 readonly_sandbox。
+  # 同事不能使用 full 或 sandbox_prep：full 在启动时强制降级；
+  # sandbox_prep 只允许主人在本人私聊频道显式触发，创建失败不会回退真实工作目录。
+  colleague_mode: "readonly_sandbox"
   denied_path_patterns:
     - ".env*"
     - "*secret*"
@@ -49,4 +59,4 @@ worktree:
   cleanup_days: 7
 
 cloud_fallback:
-  sync_summary: false
+  sync_summary: false         # 默认关闭。开启后只能同步已确认的 public_sandbox/published
