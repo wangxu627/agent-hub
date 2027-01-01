@@ -32,6 +32,11 @@ def is_write_request(text: str) -> bool:
     return bool(text and WRITE_INTENT_RE.search(text))
 
 
+def worktree_prep_allowed(execution_tier: str, disclosure_scope: str) -> bool:
+    """Real-repo worktrees are owner private chats only. Colleagues and group rooms never qualify."""
+    return execution_tier == "owner" and disclosure_scope == "owner_private"
+
+
 @dataclass
 class WorktreeInfo:
     task_id: str
