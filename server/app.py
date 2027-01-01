@@ -1382,14 +1382,15 @@ def create_app(
                         )
                         continue
                     if content:
-                        msg = await hub.publish_message(
+                        await hub.publish_message(
                             room_id,
                             fresh_agent,
                             content,
                             reply_to=reply_to,
                             idempotency_key=idempotency_key,
                         )
-                        db.set_agent_cursor(fresh_agent["id"], room_id, msg["seq"])
+                        # Only message.ack moves agent_cursors. A reply, including a
+                        # failure notice, must not skip a trigger the daemon did not ack.
                 elif etype == "task.upsert":
                     room_id = event.get("room_id") or "general"
                     if not db.get_room(room_id) or not db.is_room_member(room_id, fresh_agent["id"]):

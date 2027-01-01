@@ -65,6 +65,9 @@ def test_agent_progress_streaming_and_summary_sync(tmp_path: Path) -> None:
             await user_client.start_server()
             await agent_client.start_server()
             try:
+                login = await user_client.post("/api/auth/login", json={"handle": "me", "password": "admin123"})
+                assert login.status == 200
+
                 async with user_client.ws_connect("/ws/user") as ws_user:
                     first = await ws_user.receive_json()
                     assert first["type"] == "presence.snapshot"
@@ -99,7 +102,10 @@ def test_agent_progress_streaming_and_summary_sync(tmp_path: Path) -> None:
                         put_resp = await agent_client.put(
                             "/api/agents/agent-architect/summary",
                             headers={"Authorization": "Bearer dev-token-architect"},
-                            json={"summary": "# Work Ledger\n- Completed Phase 3"},
+                            json={
+                                "summary": "# Work Ledger\n- Completed Phase 3",
+                                "source": "confirmed_public_sandbox",
+                            },
                         )
                         assert put_resp.status == 200
                         stored = app["db"].get_agent_summary("agent-architect")

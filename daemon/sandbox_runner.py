@@ -65,6 +65,9 @@ _SYSTEM_READ_ROOTS = (
     "/dev",
     "/lib",
     "/lib64",
+    # macOS /usr/bin/python3 is an xcrun shim into this toolchain. Colleague
+    # acceptance probes and system Python need it readable; it is not a home directory.
+    "/Applications/Xcode.app/Contents/Developer",
 )
 
 

@@ -720,11 +720,29 @@ def test_agenthub_work_ledger_and_cli_adapter_integration(tmp_path: Path, monkey
         session_store=RoomSessionStore(str(tmp_path / "sess.json")),
         cli_model="dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017",
         collector_cfg={"enabled": True, "data_dir": str(col_dir), "lookback_days": 2},
+        public_sandbox_dir=str(sandbox_dir),
+        colleague_mode="readonly_sandbox",
     )
     monkeypatch.setattr("shutil.which", lambda exe, path=None: f"/usr/bin/{exe}")
 
-    async def fake_exec(resolved_exe, extra_args, stdin_bytes, env, cwd_override=None, progress_cb=None):
-        recorded.append({"args": extra_args})
+    async def fake_exec(
+        resolved_exe,
+        extra_args,
+        stdin_bytes,
+        env,
+        cwd_override=None,
+        progress_cb=None,
+        forward_stderr=True,
+        argv_wrapper=None,
+    ):
+        del resolved_exe, env, cwd_override, progress_cb, forward_stderr
+        recorded.append(
+            {
+                "args": list(extra_args),
+                "stdin": stdin_bytes.decode("utf-8") if stdin_bytes else "",
+                "argv_wrapper": argv_wrapper,
+            }
+        )
         return 0, "ok", ""
 
     monkeypatch.setattr(adapter, "_exec_subprocess", fake_exec)
@@ -732,17 +750,36 @@ def test_agenthub_work_ledger_and_cli_adapter_integration(tmp_path: Path, monkey
     async def run() -> None:
         room = {"id": "general", "name": "群"}
         agent_info = {"id": "a1", "handle": "me_bot", "display_name": "我的分身", "owner_id": "u-owner"}
-        msg = {"id": 1, "seq": 1, "sender_id": "u-alice", "sender_name": "Alice", "sender_handle": "alice", "content": "OrderService 进展如何"}
-        caller_col = {"sender_id": "u-alice", "sender_name": "Alice", "is_owner": False, "owner_id": "u-owner"}
+        msg = {
+            "id": 1,
+            "seq": 1,
+            "sender_id": "u-alice",
+            "sender_name": "Alice",
+            "sender_handle": "alice",
+            "sender_kind": "human",
+            "content": "OrderService 进展如何",
+        }
+        caller_col = {
+            "sender_id": "u-alice",
+            "sender_name": "Alice",
+            "sender_kind": "human",
+            "is_owner": False,
+            "owner_id": "u-owner",
+        }
         reply = await adapter.generate_reply(agent_info, room, msg, [msg], caller=caller_col)
         assert reply == "ok"
 
     asyncio.run(run())
     args = recorded[0]["args"]
+    stdin_prompt = recorded[0]["stdin"]
     assert "--model" in args and "dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017" in args
-    prompt_arg = args[-1]
-    assert "OrderService" in prompt_arg
-    assert "私人面经复盘" not in prompt_arg
+    assert "--no-tools" in args
+    assert "--yolo" not in args
+    assert recorded[0]["argv_wrapper"] is not None
+    assert "完成网关重试退避逻辑" in stdin_prompt
+    assert "OrderService" in stdin_prompt
+    assert "私人面经复盘" not in stdin_prompt
+    assert "DRAFT_ONLY_SHOULD_NOT_LEAK" not in stdin_prompt
 
     # Test YAML config save/load + parse_args_with_config collector section
     cfg_yaml = tmp_path / "collector.yaml"
