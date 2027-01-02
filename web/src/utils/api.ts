@@ -1,4 +1,14 @@
-import type { AuditLogItem, BootstrapPayload, ChatMessage, Participant, Room, TaskItem } from "../types";
+import type {
+  AgentWakeConfig,
+  AgentWakeTestResult,
+  AuditLogItem,
+  BootstrapPayload,
+  ChatMessage,
+  OnboardCodePayload,
+  Participant,
+  Room,
+  TaskItem,
+} from "../types";
 
 async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -142,6 +152,67 @@ export const api = {
 
   deleteAgent: (agentId: string) =>
     jsonReq<{ deleted: string }>(`/api/agents/${encodeURIComponent(agentId)}`, { method: "DELETE" }),
+
+  createAgentOnboardCode: async (
+    agentId: string,
+    opts?: {
+      room_id?: string;
+      cli_tool?: string;
+      background_service?: boolean;
+      no_collector?: boolean;
+      interval_minutes?: number;
+      preset?: string;
+    },
+  ): Promise<OnboardCodePayload> => {
+    const res = await jsonReq<OnboardCodePayload | { onboard: OnboardCodePayload }>(
+      `/api/agents/${encodeURIComponent(agentId)}/onboard-code`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(opts || {}),
+      },
+    );
+    return "onboard" in res && res.onboard ? res.onboard : (res as OnboardCodePayload);
+  },
+
+  getAgentWake: async (agentId: string): Promise<AgentWakeConfig> => {
+    const res = await jsonReq<AgentWakeConfig | { wake: AgentWakeConfig }>(
+      `/api/agents/${encodeURIComponent(agentId)}/wake`,
+    );
+    return "wake" in res && res.wake ? res.wake : (res as AgentWakeConfig);
+  },
+
+  updateAgentWake: async (
+    agentId: string,
+    payload: {
+      kind: string;
+      url: string;
+      secret?: string;
+      signed?: boolean;
+      enabled?: boolean;
+    },
+  ): Promise<AgentWakeConfig> => {
+    const res = await jsonReq<AgentWakeConfig | { wake: AgentWakeConfig }>(
+      `/api/agents/${encodeURIComponent(agentId)}/wake`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    return "wake" in res && res.wake ? res.wake : (res as AgentWakeConfig);
+  },
+
+  testAgentWake: (agentId: string) =>
+    jsonReq<AgentWakeTestResult>(`/api/agents/${encodeURIComponent(agentId)}/wake/test`, {
+      method: "POST",
+    }),
+
+  deleteAgentWake: (agentId: string) =>
+    jsonReq<{ ok?: boolean; deleted?: boolean }>(
+      `/api/agents/${encodeURIComponent(agentId)}/wake`,
+      { method: "DELETE" },
+    ),
 
   listTasks: (ownerId: string) =>
     jsonReq<{ tasks: TaskItem[] }>(`/api/tasks?owner_id=${encodeURIComponent(ownerId)}`),

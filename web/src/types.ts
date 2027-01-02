@@ -1,5 +1,43 @@
 export type AuthMode = "dev" | "password";
 
+export type WakeMode = "ws_daemon" | "webhook" | "cron_poll" | "offline";
+
+export interface OnboardCodePayload {
+  code: string;
+  expires_at: number;
+  ttl_seconds: number;
+  hub_url: string;
+  urls: {
+    daemon_setup_md: string;
+    daemon_sh: string;
+    daemon_ps1: string;
+    webhook_skill_md: string;
+    cron_skill_md: string;
+  };
+}
+
+export interface AgentWakeConfig {
+  configured: boolean;
+  kind: string;
+  url: string;
+  enabled: boolean;
+  signed: boolean;
+  has_secret?: boolean;
+  checkin_interval_min: number;
+  last_polled_at?: number | null;
+  last_wake_at?: number | null;
+  last_wake_ok?: boolean;
+  last_wake_detail?: string;
+}
+
+export interface AgentWakeTestResult {
+  ok: boolean;
+  status?: number;
+  detail?: string;
+  error?: string;
+  reply?: string;
+}
+
 export interface RoomLastMessage {
   seq: number;
   sender_name: string;
@@ -60,6 +98,9 @@ export interface Participant {
   status?: "online" | "thinking" | "offline";
   status_room_id?: string | null;
   status_detail?: string;
+  wake_mode?: WakeMode;
+  checkin_interval_min?: number;
+  last_polled_at?: number | null;
   capabilities?: string[];
   console_meta?: ConsoleMeta | null;
 }
@@ -141,6 +182,8 @@ export type ServerWsEvent =
       room_id?: string;
       agent_id?: string;
       agent_name?: string;
+      wake_mode?: WakeMode;
+      checkin_interval_min?: number;
     }
   | { type: "task.upsert"; task: TaskItem }
   | {
