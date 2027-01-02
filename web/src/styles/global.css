@@ -1285,6 +1285,11 @@ body {
   background: var(--surface);
 }
 
+.field input.field-input-error {
+  border-color: var(--red);
+  background: var(--red-soft);
+}
+
 .avatar-dropdown {
   position: relative;
   width: 100%;

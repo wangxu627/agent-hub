@@ -989,7 +989,7 @@ export function App() {
         ownedAgents={ownedAgents}
         consoleEvents={consoleEvents}
         onOpenRegisterAgent={() => setAgentModalState({ open: true, initialAgent: null })}
-        onToast={(title, body) => showToast(title, body)}
+        onToast={showToast}
         isMobile={isMobile}
       />
     </main>
@@ -1427,7 +1427,7 @@ export function App() {
                   onAddHumanDev={() => void handleAddHumanDev()}
                   onChangeSender={handleChangeSender}
                   onLogout={() => void handleLogout()}
-                  onToast={(title, body) => showToast(title, body)}
+                  onToast={showToast}
                 />
               )}
             </div>
@@ -1615,7 +1615,7 @@ export function App() {
         currentUser={currentUser}
         lanIp={lanIp}
         onClose={() => setAdminModalState((s) => ({ ...s, open: false }))}
-        onToast={(title, body) => showToast(title, body)}
+        onToast={showToast}
         onUsersChanged={async (removedIds) => {
           if (removedIds && removedIds.length > 0) {
             const set = new Set(removedIds);
@@ -1638,7 +1638,7 @@ export function App() {
         currentUser={actingUser}
         lanIp={lanIp}
         onClose={() => setAgentModalState({ open: false, initialAgent: null })}
-        onToast={(title, body) => showToast(title, body)}
+        onToast={showToast}
       />
 
       <InviteMembersModal

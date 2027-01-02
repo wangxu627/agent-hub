@@ -97,6 +97,13 @@ export function AgentModal({
   );
 
   const prevLiveOnlineRef = useRef<boolean | null>(null);
+  const sessionKeyRef = useRef<string | null>(null);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const currentRoomIdRef = useRef(currentRoomId);
+  currentRoomIdRef.current = currentRoomId;
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
 
   const fetchOnboardCode = useCallback(
     async (
@@ -117,7 +124,7 @@ export function AgentModal({
         const payload = await api.createAgentOnboardCode(agentId, opts);
         setOnboardCode(payload);
         if (notifyOnSuccess) {
-          onToast("已刷新配对码", "新的一次性配对码已签发，15 分钟内单次兑换有效");
+          onToastRef.current("已刷新配对码", "新的一次性配对码已签发，15 分钟内单次兑换有效");
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "配对码签发失败";
@@ -126,7 +133,7 @@ export function AgentModal({
         setOnboardLoading(false);
       }
     },
-    [onToast],
+    [],
   );
 
   const fetchWakeConfig = useCallback(async (agentId: string) => {
@@ -143,9 +150,18 @@ export function AgentModal({
     }
   }, []);
 
-  // 打开/切换目标 Agent 时初始化向导（严格落实决策 1A 与决策 3 默认值）
+  // 仅在弹窗从关闭打开或切换目标 Agent 时初始化（避免 App 因 WS 心跳/成员广播重渲染而清空表单或重置向导）
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      sessionKeyRef.current = null;
+      return;
+    }
+    const nextKey = initialAgent ? `edit:${initialAgent.id}` : "create";
+    if (sessionKeyRef.current === nextKey) {
+      return;
+    }
+    sessionKeyRef.current = nextKey;
+
     setError("");
     setAvatarPickerOpen(false);
     setCreating(false);
@@ -175,7 +191,7 @@ export function AgentModal({
       setSelectedTool(detectedTool);
       setWebhookPreset(detectedPreset);
       void fetchOnboardCode(initialAgent.id, {
-        room_id: currentRoomId,
+        room_id: currentRoomIdRef.current,
         cli_tool: detectedTool,
         background_service: true,
         no_collector: false,
@@ -192,7 +208,7 @@ export function AgentModal({
       setSelectedTool("claude");
       setWebhookPreset("grokbot");
     }
-  }, [open, initialAgent, currentRoomId, fetchOnboardCode, fetchWakeConfig]);
+  }, [open, initialAgent, fetchOnboardCode, fetchWakeConfig]);
 
   // 实时监听目标 Bot 上线状态切换
   const liveAgent = resultAgent
@@ -206,13 +222,13 @@ export function AgentModal({
       return;
     }
     if (prevLiveOnlineRef.current === false && liveBadge.isLiveOnline) {
-      onToast(
+      onToastRef.current(
         "Bot 已成功接入",
         `「@${resultAgent.display_name}」已上线（${liveBadge.modeLabel}），现在可以在群里 @TA 对话了！`,
       );
     }
     prevLiveOnlineRef.current = liveBadge.isLiveOnline;
-  }, [open, resultAgent, liveBadge.isLiveOnline, liveBadge.modeLabel, onToast]);
+  }, [open, resultAgent, liveBadge.isLiveOnline, liveBadge.modeLabel]);
 
   if (!open) return null;
 
@@ -253,19 +269,24 @@ export function AgentModal({
 
   const handleCreate = async () => {
     setError("");
-    if (!name.trim()) {
-      setError("请填写 Bot 名称");
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      const msg = "请先填写 Bot 名称（例如：我的Claude、Grok助手）";
+      setError(msg);
+      onToastRef.current("请填写 Bot 名称", msg);
+      modalRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      window.setTimeout(() => nameInputRef.current?.focus(), 0);
       return;
     }
     setCreating(true);
     try {
       const res = await api.createAgent({
-        display_name: name.trim(),
+        display_name: trimmedName,
         owner_id: currentUser?.id || "user-owner",
         role_desc: desc.trim(),
         trigger_mode: mode,
         avatar: selectedAvatar,
-        room_ids: [currentRoomId],
+        room_ids: [currentRoomIdRef.current],
       });
       const created = res.agent;
       const detectedTool = detectDefaultToolKey(`${created.display_name} ${created.handle}`);
@@ -279,8 +300,13 @@ export function AgentModal({
       setSelectedTool(detectedTool);
       setWebhookPreset(detectedPreset);
       prevLiveOnlineRef.current = false;
+      modalRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      onToastRef.current(
+        "Bot 注册成功",
+        `「@${created.display_name}」已加入当前群，请按向导完成接入`,
+      );
       void fetchOnboardCode(created.id, {
-        room_id: currentRoomId,
+        room_id: currentRoomIdRef.current,
         cli_tool: detectedTool,
         background_service: true,
         no_collector: noCollector,
@@ -289,7 +315,9 @@ export function AgentModal({
       });
       void fetchWakeConfig(created.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建失败");
+      const msg = err instanceof Error ? err.message : "创建失败";
+      setError(msg);
+      onToastRef.current("Bot 注册失败", msg);
     } finally {
       setCreating(false);
     }
@@ -408,7 +436,7 @@ export function AgentModal({
           if (e.target === e.currentTarget) onClose();
         }}
       >
-        <div className={`modal ${resultAgent ? "modal-wizard" : ""}`}>
+        <div ref={modalRef} className={`modal ${resultAgent ? "modal-wizard" : ""}`}>
           <div className="avatar-popup-head" style={{ marginBottom: resultAgent ? "10px" : "14px" }}>
             <h3 id="agentModalTitle" style={{ margin: 0 }}>
               {resultAgent
@@ -429,8 +457,14 @@ export function AgentModal({
           </div>
 
           {!resultAgent ? (
-            <div id="agentFormWrap">
-              {error && <div className="auth-error">{error}</div>}
+            <form
+              id="agentFormWrap"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreate();
+              }}
+              noValidate
+            >
               <div className="field">
                 <label>归属用户（当前身份）</label>
                 <input
@@ -441,10 +475,17 @@ export function AgentModal({
                 />
               </div>
               <div className="field">
-                <label>Bot 名称（群里 @ 时直接使用此名称，不可重名）</label>
+                <label>
+                  Bot 名称 <span style={{ color: "var(--red)" }}>*</span>（必填，群里 @ 时直接使用，不可重名）
+                </label>
                 <input
+                  ref={nameInputRef}
+                  className={error && !name.trim() ? "field-input-error" : undefined}
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (error) setError("");
+                  }}
                   placeholder="例如：我的Claude、Grok助手、Muse顾问"
                 />
               </div>
@@ -488,6 +529,11 @@ export function AgentModal({
                   <option value="all">监听本群全部消息</option>
                 </select>
               </div>
+              {error && (
+                <div className="auth-error" role="alert">
+                  {error}
+                </div>
+              )}
               <div className="modal-actions">
                 <button
                   type="button"
@@ -498,15 +544,14 @@ export function AgentModal({
                   取消
                 </button>
                 <button
-                  type="button"
+                  type="submit"
                   className="btn-black"
                   disabled={creating}
-                  onClick={() => void handleCreate()}
                 >
                   {creating ? "注册中..." : "注册到本群并打开接入向导"}
                 </button>
               </div>
-            </div>
+            </form>
           ) : (
             <div id="agentResultWrap" className="wizard-body">
               {/* 顶部实时连入状态感知栏 */}
