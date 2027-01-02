@@ -15,6 +15,13 @@
   overflow: hidden;
 }
 
+/* 挂入 App 的 panel / 手机视图后占满剩余高度，避免工作台被压成一条。 */
+.panel > .pc-root,
+.mobile-view-panel > .pc-root {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 :root[data-theme="dark"] .pc-root {
   --surface: #16181d;
   --surface-soft: #22262e;

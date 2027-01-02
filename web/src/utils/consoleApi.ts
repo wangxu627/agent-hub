@@ -4,40 +4,16 @@
  * 以及 ConsoleMeta、WebSocket 事件和 15 个 RPC Action 的请求/响应类型。
  * 失败时抛出带 HTTP status 与 error_code 的 ConsoleRpcError，供界面区分隐私拦截、离线与超时。
  */
-import type { Participant } from "../types";
+import type { ConsoleMeta, ConsoleWsEvent, Participant } from "../types";
+
+/** 与 App.tsx 共用 types 中的进度帧与宿主摘要，避免总装时字段可选性分叉。 */
+export type { ConsoleMeta, ConsoleWsEvent };
 
 /** 本机控制台隐私策略。standard 为远端默认保守模式。 */
 export type PrivacyMode = "standard" | "full_owner" | "disabled";
 
-/** Daemon hello / console.meta.update 上报、且仅主人可见的宿主摘要。 */
-export interface ConsoleMeta {
-  hostname: string;
-  platform: string;
-  collector_enabled: boolean;
-  collector_auto_run: boolean;
-  scheduler_leader: boolean;
-  privacy_mode: PrivacyMode;
-  allow_private_reads: boolean;
-  last_collected_at: string | null;
-}
-
-/** 本人名下助手，附带能力列表与工作台元数据（非主人侧会被 Hub 剥离）。 */
-export type ConsoleAgent = Participant & {
-  capabilities?: string[];
-  console_meta?: ConsoleMeta | null;
-};
-
-/** 长耗时任务经 /ws/user 转发给主人的进度帧。 */
-export interface ConsoleWsEvent {
-  type: "console.event";
-  agent_id: string;
-  job_id: string;
-  action: string;
-  event: "job.progress" | "job.done" | "job.error";
-  stage?: string | null;
-  result?: unknown;
-  error?: string | null;
-}
+/** 本人名下助手。capabilities / console_meta 与群聊 Participant 同一类型，非主人侧由 Hub 剥离。 */
+export type ConsoleAgent = Participant;
 
 /**
  * 工作台 RPC 失败。

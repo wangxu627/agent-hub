@@ -4,7 +4,7 @@
  * 由总装阶段按冻结 Props 挂入 App，本文件不依赖 App 改动即可独立类型检查。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Participant } from "../types";
+import type { ConsoleWsEvent, Participant } from "../types";
 import type {
   CollectorRunMode,
   CollectorStats,
@@ -12,7 +12,6 @@ import type {
   ConfigUpdateParams,
   ConsoleAgent,
   ConsoleMeta,
-  ConsoleWsEvent,
   ProjectCard,
   ReportKind,
   SandboxFileMeta,

@@ -168,6 +168,10 @@ flowchart LR
    - 采集初筛：涉及个人敏感关键词（如薪资、绩效、面试、理财、股票持仓等）或命中敏感路径的事件初始标记为 `private`。
    - 摘要二次校验：大模型可通过 `visibility_overrides` 将误标为 `public` 的私人事项降级回 `private`。
    - 消费隔离：`scope="colleague"` 提问时，底层 SQL 查询强制附加 `visibility = 'public'` 过滤条件，仅返回 `public` 事件、项目卡与 `public_markdown`，`private` 数据在物理检索层即不可见。
+5. **个人工作台远端隐私与 Hub 零落盘**
+   - 默认 `console.privacy_mode: "standard"` 且当前 Hub 不是回环地址时，本机 Daemon 拒绝 `collector.reports.get(kind=daily_private)`、`collector.qa.ask(scope=owner)`，以及任何试图把 `privacy_mode` 改成 `full_owner` 的远端 `collector.config.update`。提权只能改本机 `collector.yaml` / `agent.yaml`。
+   - Hub `/api/console/*` 只按真实登录会话校验 `owner_id`（管理员也不能代发），RPC 与 `console.event` 仅在内存中转发给主人，不把扫描结果、随手记、草稿或控制台配置写入 SQLite。
+   - Service Worker 对 `/api/` 与 `/todo/api/` 走网络直通，不写入 CacheStorage。对应强制验收是 Gate 11 与 Gate 12。
 
 ---
 
@@ -267,8 +271,10 @@ uv run python -m daemon.collector --ask "这两天对外可同步的工作进展
 
 ```bash
 uv run python -m pytest tests/test_collector.py -v
-# 或运行全量回归测试（含 Phase 1~3 与 Collector）
+# 或运行全量回归测试（含 Phase 1~3、Collector 与 Gate 01~12）
 uv run python -m pytest -v
+# 零 Token 安全门禁（含个人工作台 Gate 11/12 与前端生产构建）
+uv run python scripts/verify_security_gates.py
 ```
 
 ---

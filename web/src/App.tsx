@@ -6,6 +6,7 @@ import { ChatPane } from "./components/ChatPane";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { MePanel } from "./components/MePanel";
 import { MobileTabBar, type MobileTabId } from "./components/MobileTabBar";
+import { PersonalConsole } from "./components/PersonalConsole";
 import { RoomInfoSheet } from "./components/RoomInfoSheet";
 import { InviteMembersModal, JoinModal, RoomModal } from "./components/RoomModals";
 import { Sidebar } from "./components/Sidebar";
@@ -964,82 +965,19 @@ export function App() {
     }
   };
 
-  const renderPersonalConsole = () => {
-    // WP-D: replace placeholder with <PersonalConsole currentUser={currentUser} ownedAgents={ownedAgents} consoleEvents={consoleEvents} onOpenRegisterAgent={() => setAgentModalState({ open: true, initialAgent: null })} onToast={(title, body) => showToast(title, body)} isMobile={isMobile} />
-    const onlineAgents = ownedAgents.filter((a) => a.online);
-    const latestEvent = consoleEvents.length > 0 ? consoleEvents[consoleEvents.length - 1] : null;
-    return (
-      <main className={`panel console-placeholder-panel ${isMobile ? "mobile-view-panel" : ""}`}>
-        <header className={isMobile ? "mobile-top-bar" : "chat-header"}>
-          <div className={isMobile ? "mobile-top-title-group" : ""}>
-            <h2 className={isMobile ? "mobile-top-title" : ""}>个人工作台</h2>
-            {!isMobile && (
-              <p>
-                {currentUser ? `${currentUser.display_name} (@${currentUser.handle})` : "未登录"} ·
-                本人在线工作助手 {onlineAgents.length} / {ownedAgents.length}
-              </p>
-            )}
-          </div>
-          <button
-            type="button"
-            className="pill-btn"
-            onClick={() => setAgentModalState({ open: true, initialAgent: null })}
-          >
-            + 注册 Bot
-          </button>
-        </header>
-        <div className={isMobile ? "mobile-scroll-body" : "inspector-body"}>
-          <div className="card me-stack">
-            <div className="card-head" style={{ marginBottom: 0 }}>
-              <h3>单 Daemon 个人工作台已就绪</h3>
-              <span className="conn-pill">
-                在线 {onlineConsoleAgentCount} / {ownedAgents.length}
-              </span>
-            </div>
-            <div className="meta-small">
-              本视图为个人工作台挂载点（总装阶段接入完整 <code>PersonalConsole</code> 模块）。
-              已监听实时 <code>console.event</code> 通道（当前缓存事件：{consoleEvents.length} 条）。
-            </div>
-            {latestEvent && (
-              <div className="meta-small">
-                最近事件：{latestEvent.action} · {latestEvent.event}
-                {latestEvent.stage ? ` (${latestEvent.stage})` : ""}
-              </div>
-            )}
-            {ownedAgents.length === 0 ? (
-              <button
-                type="button"
-                className="btn-black"
-                onClick={() => setAgentModalState({ open: true, initialAgent: null })}
-              >
-                + 注册我的第一个工作助手 Bot
-              </button>
-            ) : (
-              <div className="me-stack">
-                {ownedAgents.map((a) => (
-                  <div key={a.id} className="agent-row" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <div>
-                      <strong>{a.display_name}</strong>{" "}
-                      <span className="meta-small">@{a.handle}</span>
-                    </div>
-                    <span
-                      style={{
-                        color: a.online ? "var(--green)" : "var(--muted)",
-                        fontSize: "12px",
-                        fontWeight: 600,
-                      }}
-                    >
-                      ● {a.online ? "在线" : "离线"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </main>
-    );
-  };
+  // 总装挂载：桌面 /console 与手机端 Tab 3「工作台」共用同一组件，传入冻结 Props。
+  const renderPersonalConsole = () => (
+    <main className={`panel ${isMobile ? "mobile-view-panel" : ""}`}>
+      <PersonalConsole
+        currentUser={currentUser}
+        ownedAgents={ownedAgents}
+        consoleEvents={consoleEvents}
+        onOpenRegisterAgent={() => setAgentModalState({ open: true, initialAgent: null })}
+        onToast={(title, body) => showToast(title, body)}
+        isMobile={isMobile}
+      />
+    </main>
+  );
 
   const renderMobileChatsTab = () => (
     <section className="mobile-view-panel">

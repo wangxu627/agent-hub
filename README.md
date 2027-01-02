@@ -149,7 +149,7 @@ uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder --note 
 
 - **默认密码鉴权**：服务端默认以 `AGENTHUB_AUTH_MODE=password` 启动（可通过 `AGENTHUB_ADMIN_PASSWORD` 指定 `@me` 管理员初始密码），所有房间、聊天记录、审计日志、Team Todo 接口与 WebSocket 均按会话身份与房间作用域隔离。
 - **双轴权限与 4D 沙盒**：Daemon 对非主人/群聊触发强制收敛至公开沙盒只读范围，并在 macOS（`sandbox-exec`）/ Linux（`bwrap`）下限制可读路径、环境变量与内网访问；原始采集（L0）与工作账本（L1）默认私密，需经主人确认才发布至 `~/.agenthub/public_sandbox/published/`。
-- **零 Token 安全验收**：
+- **零 Token 安全验收**（Gate 01 ~ Gate 12，含个人工作台真实主人绑定与 Hub 零落盘）：
   ```bash
   uv run python scripts/verify_security_gates.py
   ```

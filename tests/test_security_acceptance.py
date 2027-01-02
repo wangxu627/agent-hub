@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +21,10 @@ import pytest
 from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
-from daemon.agent_daemon import CLIAdapter, PersistentAgentDaemon, RoomSessionStore
+from daemon.agent_daemon import CLIAdapter, DemoAdapter, PersistentAgentDaemon, RoomSessionStore
+from daemon.collector.config import CollectorConfig, load_collector_config, save_collector_config
+from daemon.collector.models import AgentDef, DiscoverySnapshot, Evidence, ScanResult
+from daemon.collector_service import CollectorService
 from daemon.public_sandbox import PublicSandboxManager
 from daemon.sandbox_runner import SandboxRunner
 from daemon.share_policy import SharePolicy
@@ -1223,3 +1228,614 @@ def test_gate10_revoked_permissions_block_queued_and_active_sessions(tmp_path: P
                 await bob.close()
 
     asyncio.run(run())
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_GATE11_HOST = "GATE11-OWNER-SECRET-HOST"
+_GATE11_PLATFORM = "gate11-secret-platform"
+_GATE11_STAGE = "GATE11_OWNER_ONLY_PROGRESS"
+_GATE11_RESULT = "GATE11_RESULT_SECRET"
+_GATE12_NOTE = "GATE12_PRIVATE_NOTE_7k2"
+_GATE12_DRAFT = "GATE12_DRAFT_BODY_7k2"
+_GATE12_SCAN = "GATE12_SCAN_ONLY_LOCAL_7k2"
+_GATE12_MODEL = "gate12-local-model-7k2"
+
+# 在隔离的 Service Worker 全局里回放 fetch，确认 API 路径不进入 CacheStorage。
+_SW_PROBE_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const swPath = process.argv[2];
+const source = fs.readFileSync(swPath, "utf8");
+const puts = [];
+const respondWith = [];
+const pending = [];
+const cacheApi = {
+  async match() { return undefined; },
+  async put(request) {
+    const url = request && request.url ? request.url : String(request || "");
+    puts.push(url);
+  },
+};
+const selfObj = {
+  location: { origin: "http://hub.local" },
+  skipWaiting() {},
+  clients: { claim: async () => {}, matchAll: async () => [], openWindow: async () => {} },
+  navigator: {},
+  _listeners: {},
+  addEventListener(type, fn) {
+    (this._listeners[type] ||= []).push(fn);
+  },
+};
+const sandbox = {
+  self: selfObj,
+  caches: { open: async () => cacheApi, keys: async () => [], delete: async () => true },
+  fetch: async () => ({ ok: true, status: 200, clone() { return this; } }),
+  URL, Response, Set, Map, Promise, console,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: swPath });
+
+function fire(urlPath, extra) {
+  const request = {
+    method: (extra && extra.method) || "GET",
+    url: "http://hub.local" + urlPath,
+    mode: (extra && extra.mode) || "cors",
+  };
+  const event = {
+    request,
+    respondWith(promise) {
+      respondWith.push(urlPath);
+      pending.push(Promise.resolve(promise));
+    },
+  };
+  for (const fn of selfObj._listeners.fetch || []) fn(event);
+}
+
+const bypass = [
+  ["/api/console/agents", {}],
+  ["/api/auth/login", {}],
+  ["/todo/api/items", {}],
+  ["/todo/api/", {}],
+  ["/ws/user", {}],
+  ["/sw.js", {}],
+  ["/api/console/agent-architect/rpc", { method: "POST" }],
+];
+for (const [path, extra] of bypass) fire(path, extra);
+fire("/assets/app.js", {});
+fire("/icons/icon-192.png", {});
+fire("/console", { mode: "navigate" });
+
+Promise.all(pending).then(() => {
+  const leaked = puts.filter((url) =>
+    url.includes("/api/") || url.includes("/todo/api/") || url.includes("/ws/")
+  );
+  process.stdout.write(JSON.stringify({
+    fetchListeners: (selfObj._listeners.fetch || []).length,
+    respondWith,
+    puts,
+    leaked,
+  }));
+}).catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+
+
+def _dump_hub_sqlite_text(db) -> str:
+    """序列化 Hub SQLite 全部业务表的每一行，用于断言控制台内容零落盘。"""
+    tables = [
+        row[0]
+        for row in db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    ]
+    parts: List[str] = []
+    for table in tables:
+        rows = db.conn.execute(f"SELECT * FROM {table}").fetchall()
+        for row in rows:
+            parts.append(json.dumps(dict(row), ensure_ascii=False, default=str))
+    return "\n".join(parts)
+
+
+def _last_participant(events: List[Dict[str, Any]], participant_id: str) -> Optional[Dict[str, Any]]:
+    """取事件流里该参与者最后一次出现的快照；还没广播到时返回 None。"""
+    found: Optional[Dict[str, Any]] = None
+    for event in events:
+        if event.get("type") != "presence.snapshot":
+            continue
+        for participant in event.get("participants") or []:
+            if participant.get("id") == participant_id:
+                found = participant
+    return found
+
+
+async def _recv_until(ws, predicate, timeout: float = 8.0) -> List[Dict[str, Any]]:
+    """从单条 WebSocket 读到谓词命中。超时抛 AssertionError，并带上已读事件。"""
+    events: List[Dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        msg = await asyncio.wait_for(ws.receive(), timeout=max(0.1, deadline - loop.time()))
+        if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR):
+            events.append({"type": "__closed__"})
+            break
+        if msg.type != WSMsgType.TEXT:
+            continue
+        event = msg.json()
+        events.append(event)
+        if predicate(event):
+            return events
+    raise AssertionError(f"timed out waiting for websocket event; saw {events!r}")
+
+
+def _strip_js_comments(text: str) -> str:
+    """去掉 JS 块注释与行注释，避免文件头说明里的 respondWith 字样干扰顺序断言。"""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//.*?$", "", text, flags=re.M)
+
+
+def _assert_sw_source(text: str, label: str) -> None:
+    """静态确认 fetch 处理里 API 旁路早于 respondWith，且覆盖 /api/ 与 /todo/api/。"""
+    code = _strip_js_comments(text)
+    api_at = code.find('pathname.startsWith("/api/")')
+    todo_at = code.find('pathname.startsWith("/todo/api/")')
+    respond_at = code.find("event.respondWith")
+    assert api_at >= 0, f"{label} missing /api/ bypass"
+    assert todo_at >= 0, f"{label} missing /todo/api/ bypass"
+    assert respond_at > api_at, f"{label} caches API before the bypass return"
+    assert "cache.put" in code, f"{label} lost static cache path"
+    assert "CLEAR_USER_STATE" in code
+
+
+def _probe_sw_routes(sw_path: Path, probe_dir: Path) -> None:
+    """用 Node 回放 sw.js 的 fetch 路由，断言 API/Todo/WS 不调用 respondWith、不写缓存。"""
+    node = shutil.which("node")
+    assert node, "node is required to exercise Service Worker route behavior"
+    probe = probe_dir / "sw_probe.js"
+    probe.write_text(_SW_PROBE_JS, encoding="utf-8")
+    completed = subprocess.run(
+        [node, str(probe), str(sw_path)],
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    report = json.loads(completed.stdout)
+    assert report["fetchListeners"] >= 1
+    responded = set(report["respondWith"])
+    for blocked in (
+        "/api/console/agents",
+        "/api/auth/login",
+        "/todo/api/items",
+        "/todo/api/",
+        "/ws/user",
+        "/sw.js",
+        "/api/console/agent-architect/rpc",
+    ):
+        assert blocked not in responded, report
+    assert report["leaked"] == [], report
+    assert "/assets/app.js" in responded, report
+    assert any("/assets/app.js" in url for url in report["puts"]), report
+    assert not any("/api/" in url or "/todo/api/" in url for url in report["puts"])
+
+
+def test_gate11_console_strictly_bound_to_real_owner_no_impersonation(tmp_path: Path) -> None:
+    """Gate 11：控制台只绑定真实登录主人，管理员代发与同群旁观都不能看到或操作他人工作台。"""
+
+    async def run() -> None:
+        app = create_app(
+            db_path=str(tmp_path / "gate11.db"),
+            auth_mode="password",
+            todo_data_path=str(tmp_path / "todo.json"),
+        )
+        _prime_alice(app)
+        async with TestServer(app) as server:
+            anon = TestClient(server)
+            owner = TestClient(server)
+            alice = TestClient(server)
+            bob = TestClient(server)
+            admin2 = TestClient(server)
+            await anon.start_server()
+            await owner.start_server()
+            await alice.start_server()
+            await bob.start_server()
+            await admin2.start_server()
+            try:
+                # 未登录不能列助手，也不能发 RPC。
+                anon_list = await anon.get("/api/console/agents")
+                anon_rpc = await anon.post(
+                    "/api/console/agent-architect/rpc",
+                    json={"action": "collector.status", "params": {}},
+                )
+                assert anon_list.status == 401
+                assert anon_rpc.status == 401
+
+                await _login(owner, "me", _owner_password())
+                await _login(alice, "alice", "alice-pass")
+                registered = await bob.post(
+                    "/api/auth/register",
+                    json={"handle": "bob", "display_name": "Bob", "password": "bob-pass"},
+                )
+                assert registered.status == 201
+                created_admin = await owner.post(
+                    "/api/admin/users",
+                    json={
+                        "handle": "gateadmin",
+                        "display_name": "Gate Admin",
+                        "password": "gate-admin-pass",
+                        "is_admin": True,
+                        "room_ids": ["general", "dev-review"],
+                    },
+                )
+                assert created_admin.status == 201
+                admin_body = await created_admin.json()
+                assert admin_body["user"]["is_admin"] is True
+                await _login(admin2, "gateadmin", "gate-admin-pass")
+
+                # 普通用户 B 看不到、也调不了用户 A 的助手。
+                alice_agents = await (await alice.get("/api/console/agents")).json()
+                alice_ids = [item["id"] for item in alice_agents["agents"]]
+                assert "agent-architect" not in alice_ids
+                assert "agent-reviewer" in alice_ids
+                alice_spoof = await alice.get("/api/console/agents", params={"owner_id": "user-owner"})
+                assert "agent-architect" not in [item["id"] for item in (await alice_spoof.json())["agents"]]
+                alice_rpc = await alice.post(
+                    "/api/console/agent-architect/rpc",
+                    params={"sender_id": "user-owner", "user_id": "user-owner", "owner_id": "user-owner"},
+                    json={
+                        "action": "collector.status",
+                        "sender_id": "user-owner",
+                        "user_id": "user-owner",
+                        "owner_id": "user-owner",
+                        "params": {"sender_id": "user-owner", "user_id": "user-owner", "owner_id": "user-owner"},
+                    },
+                )
+                assert alice_rpc.status == 403
+                assert (await alice_rpc.json())["error_code"] == "NOT_AGENT_OWNER"
+
+                # 系统管理员即使携带代发参数，也不能操作非本人助手。
+                owner_impersonate = await owner.post(
+                    "/api/console/agent-reviewer/rpc",
+                    params={"sender_id": "user-alice", "user_id": "user-alice", "owner_id": "user-alice"},
+                    json={
+                        "action": "collector.scan",
+                        "sender_id": "user-alice",
+                        "user_id": "user-alice",
+                        "owner_id": "user-alice",
+                        "params": {"sender_id": "user-alice", "user_id": "user-alice", "owner_id": "user-alice"},
+                    },
+                )
+                assert owner_impersonate.status == 403
+                assert (await owner_impersonate.json())["error_code"] == "NOT_AGENT_OWNER"
+                admin2_impersonate = await admin2.post(
+                    "/api/console/agent-architect/rpc",
+                    json={
+                        "action": "collector.status",
+                        "sender_id": "user-owner",
+                        "user_id": "user-owner",
+                        "owner_id": "user-owner",
+                        "params": {"owner_id": "user-owner"},
+                    },
+                )
+                assert admin2_impersonate.status == 403
+                assert (await admin2_impersonate.json())["error_code"] == "NOT_AGENT_OWNER"
+                admin2_agents = await (await admin2.get("/api/console/agents")).json()
+                assert all(item["id"] != "agent-architect" for item in admin2_agents["agents"])
+                owner_agents = await (await owner.get("/api/console/agents")).json()
+                assert [item["id"] for item in owner_agents["agents"]] == ["agent-architect"]
+
+                owner_events: List[Dict[str, Any]] = []
+                alice_events: List[Dict[str, Any]] = []
+                bob_events: List[Dict[str, Any]] = []
+                admin_events: List[Dict[str, Any]] = []
+                async with (
+                    owner.ws_connect("/ws/user") as ws_owner,
+                    alice.ws_connect("/ws/user") as ws_alice,
+                    bob.ws_connect("/ws/user") as ws_bob,
+                    admin2.ws_connect("/ws/user") as ws_admin,
+                    owner.ws_connect("/ws/agent?token=dev-token-architect") as ws_agent,
+                ):
+                    pumps = [
+                        asyncio.create_task(_pump(ws_owner, owner_events)),
+                        asyncio.create_task(_pump(ws_alice, alice_events)),
+                        asyncio.create_task(_pump(ws_bob, bob_events)),
+                        asyncio.create_task(_pump(ws_admin, admin_events)),
+                    ]
+                    try:
+                        await _recv_until(ws_agent, lambda ev: ev.get("type") == "welcome")
+                        await ws_agent.send_json(
+                            {
+                                "type": "hello",
+                                "adapter": "cli:omp",
+                                "capabilities": ["chat", "collector_v1", "sandbox_v1"],
+                                "console_meta": {
+                                    "hostname": _GATE11_HOST,
+                                    "platform": _GATE11_PLATFORM,
+                                    "privacy_mode": "standard",
+                                },
+                            }
+                        )
+                        await _recv_until(ws_agent, lambda ev: ev.get("type") == "replay.done")
+                        await _wait_until(
+                            lambda: (_last_participant(owner_events, "agent-architect") or {}).get("console_meta", {}).get("hostname")
+                            == _GATE11_HOST
+                        )
+                        await _wait_until(
+                            lambda: bool((_last_participant(alice_events, "agent-architect") or {}).get("online"))
+                        )
+                        await _wait_until(
+                            lambda: bool((_last_participant(bob_events, "agent-architect") or {}).get("online"))
+                        )
+                        await _wait_until(
+                            lambda: bool((_last_participant(admin_events, "agent-architect") or {}).get("online"))
+                        )
+
+                        owner_agent = _last_participant(owner_events, "agent-architect") or {}
+                        assert owner_agent["capabilities"] == ["chat", "collector_v1", "sandbox_v1"]
+                        assert owner_agent["console_meta"]["hostname"] == _GATE11_HOST
+                        assert owner_agent["console_meta"]["platform"] == _GATE11_PLATFORM
+                        for bucket, label in (
+                            (alice_events, "colleague"),
+                            (bob_events, "colleague-bob"),
+                            (admin_events, "admin"),
+                        ):
+                            stranger = _last_participant(bucket, "agent-architect") or {}
+                            assert stranger.get("online") is True, label
+                            assert "console_meta" not in stranger, label
+                            assert "capabilities" not in stranger, label
+                            blob = json.dumps(bucket, ensure_ascii=False)
+                            assert _GATE11_HOST not in blob, label
+                            assert _GATE11_PLATFORM not in blob, label
+
+                        owner_boot = await (await owner.get("/api/bootstrap")).json()
+                        alice_boot = await (await alice.get("/api/bootstrap")).json()
+                        bob_boot = await (await bob.get("/api/bootstrap")).json()
+                        admin_boot = await (await admin2.get("/api/bootstrap")).json()
+                        owner_boot_agent = next(p for p in owner_boot["participants"] if p["id"] == "agent-architect")
+                        assert owner_boot_agent["console_meta"]["hostname"] == _GATE11_HOST
+                        assert "collector_v1" in owner_boot_agent["capabilities"]
+                        for boot, label in ((alice_boot, "alice"), (bob_boot, "bob"), (admin_boot, "admin")):
+                            boot_agent = next(p for p in boot["participants"] if p["id"] == "agent-architect")
+                            assert "console_meta" not in boot_agent, label
+                            assert "capabilities" not in boot_agent, label
+                            assert _GATE11_HOST not in json.dumps(boot, ensure_ascii=False), label
+
+                        await ws_agent.send_json(
+                            {
+                                "type": "console.event",
+                                "job_id": "cjob_gate11",
+                                "action": "collector.run",
+                                "event": "job.progress",
+                                "stage": _GATE11_STAGE,
+                                "result": {"marker": _GATE11_RESULT},
+                                "error": None,
+                            }
+                        )
+                        await _wait_until(
+                            lambda: any(
+                                ev.get("type") == "console.event" and ev.get("stage") == _GATE11_STAGE
+                                for ev in owner_events
+                            )
+                        )
+                        owner_job = next(ev for ev in owner_events if ev.get("type") == "console.event")
+                        assert owner_job["agent_id"] == "agent-architect"
+                        assert owner_job["result"]["marker"] == _GATE11_RESULT
+
+                        sentinel = await owner.post(
+                            "/api/rooms/general/messages",
+                            json={"content": "gate11-sentinel-no-console-leak"},
+                        )
+                        assert sentinel.status == 201
+                        for bucket in (alice_events, bob_events, admin_events):
+                            await _wait_until(
+                                lambda evs=bucket: any(
+                                    ev.get("type") == "message.created"
+                                    and (ev.get("message") or {}).get("content") == "gate11-sentinel-no-console-leak"
+                                    for ev in evs
+                                )
+                            )
+                            assert not any(ev.get("type") == "console.event" for ev in bucket)
+                            blob = json.dumps(bucket, ensure_ascii=False)
+                            assert _GATE11_STAGE not in blob
+                            assert _GATE11_RESULT not in blob
+                            assert _GATE11_HOST not in blob
+                    finally:
+                        for pump in pumps:
+                            pump.cancel()
+            finally:
+                await anon.close()
+                await owner.close()
+                await alice.close()
+                await bob.close()
+                await admin2.close()
+
+    asyncio.run(run())
+
+
+def test_gate12_console_zero_hub_persistence_and_standard_privacy_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 12：控制台 RPC 不落 Hub 库；非回环 standard 模式拒绝私密读取与远端提权；SW 不缓存 API。"""
+    public_sw = _REPO_ROOT / "web" / "public" / "sw.js"
+    dist_sw = _REPO_ROOT / "web" / "dist" / "sw.js"
+    _assert_sw_source(public_sw.read_text(encoding="utf-8"), "web/public/sw.js")
+    assert dist_sw.is_file(), "web/dist/sw.js missing; run npm --prefix web run build"
+    _assert_sw_source(dist_sw.read_text(encoding="utf-8"), "web/dist/sw.js")
+    for name in (
+        "index.html",
+        "manifest.webmanifest",
+        "sw.js",
+        "favicon.svg",
+        "icons/icon-192.png",
+        "icons/icon-512.png",
+        "icons/icon-maskable-512.png",
+        "icons/apple-touch-icon-180.png",
+    ):
+        assert (_REPO_ROOT / "web" / "dist" / name).is_file(), name
+    assert any((_REPO_ROOT / "web" / "dist" / "assets").glob("*"))
+    _probe_sw_routes(public_sw, tmp_path)
+    _probe_sw_routes(dist_sw, tmp_path)
+
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    data_dir = tmp_path / "collector_data"
+    sandbox_dir = tmp_path / "public_sandbox"
+    PublicSandboxManager(sandbox_dir).create_draft_from_markdown("gate12-draft.md", _GATE12_DRAFT + "\n")
+
+    def _fake_discover(self):
+        # 固定扫描结果，避免门禁测试探测真实本机工具或把用户主目录写进 Hub。
+        return DiscoverySnapshot(
+            scanned_at="2027-01-02T10:00:00Z",
+            agents=[
+                ScanResult(
+                    agent=AgentDef(
+                        key="claude_code",
+                        name="Claude Code",
+                        vendor="Anthropic",
+                        category="CLI",
+                        collector_key="claude",
+                        cli_runner_key="claude",
+                        notes=f"{_GATE12_SCAN} cfg {fake_home / '.claude'}",
+                    ),
+                    installed=True,
+                    version="1.2.3",
+                    evidence=[
+                        Evidence(
+                            kind="config",
+                            detail=f"found {fake_home / '.claude'}",
+                            path=str(fake_home / ".claude" / "settings.json"),
+                        )
+                    ],
+                    paths=[str(fake_home / ".claude")],
+                    command_path=str(fake_home / ".local" / "bin" / "claude"),
+                )
+            ],
+        )
+
+    monkeypatch.setattr("daemon.collector_service.Scanner.discover", _fake_discover)
+
+    async def run() -> None:
+        app = create_app(
+            db_path=str(tmp_path / "gate12.db"),
+            auth_mode="password",
+            todo_data_path=str(tmp_path / "todo.json"),
+        )
+        cfg_path = data_dir / "collector.yaml"
+        cfg = CollectorConfig(
+            data_dir=str(data_dir),
+            public_sandbox_dir=str(sandbox_dir),
+            enabled_agents=[],
+            git_enabled=False,
+            console_enabled=True,
+            console_privacy_mode="standard",
+            auto_run=False,
+        )
+        save_collector_config(cfg, cfg_path)
+        async with TestServer(app) as server:
+            # 传输走测试服务器，隐私判定使用非回环 URL，模拟远端 standard 模式。
+            local_ws = f"ws://127.0.0.1:{server.port}/ws/agent"
+            svc = CollectorService(
+                hub_ws_url="wss://app.example.com:20191/ws/agent",
+                config_path=cfg_path,
+                config=cfg,
+                home=fake_home,
+            )
+            assert svc.is_loopback_hub is False
+            assert svc.privacy_mode == "standard"
+            daemon = PersistentAgentDaemon(
+                hub_ws_url=local_ws,
+                token="dev-token-architect",
+                adapter=DemoAdapter(),
+                collector_service=svc,
+            )
+            daemon_task = asyncio.create_task(daemon.run_forever())
+            owner = TestClient(server)
+            await owner.start_server()
+            try:
+                await _login(owner, "me", _owner_password())
+                sw_resp = await owner.get("/sw.js")
+                assert sw_resp.status == 200
+                assert sw_resp.headers.get("Cache-Control") == "no-cache, no-store, must-revalidate"
+                assert sw_resp.headers.get("Service-Worker-Allowed") == "/"
+                def _architect_ready() -> bool:
+                    # 等到真实 Daemon hello 上报 collector_v1，再发控制台 RPC。
+                    sess = app["hub"].agent_sessions.get("agent-architect")
+                    return bool(sess and "collector_v1" in (getattr(sess, "capabilities", None) or []))
+
+                await _wait_until(_architect_ready, timeout=8)
+
+                async def call(action: str, params: Optional[Dict[str, Any]] = None):
+                    return await owner.post(
+                        "/api/console/agent-architect/rpc",
+                        json={"action": action, "params": params or {}},
+                    )
+
+                scan_resp = await call("collector.scan")
+                assert scan_resp.status == 200, await scan_resp.text()
+                scan = (await scan_resp.json())["data"]
+                scan_blob = json.dumps(scan, ensure_ascii=False)
+                assert _GATE12_SCAN in scan_blob
+                assert str(fake_home) not in scan_blob
+                assert "~/.claude" in scan_blob
+
+                note_resp = await call(
+                    "collector.note.add",
+                    {"text": _GATE12_NOTE + " 个人复盘备忘", "project_name": "Gate12", "visibility": "private"},
+                )
+                assert note_resp.status == 200, await note_resp.text()
+                assert (await note_resp.json())["data"]["event_id"].startswith("quick_note:")
+
+                draft_resp = await call("sandbox.read", {"kind": "draft", "name": "gate12-draft.md"})
+                assert draft_resp.status == 200, await draft_resp.text()
+                assert _GATE12_DRAFT in (await draft_resp.json())["data"]["content"]
+
+                cfg_resp = await call("collector.config.update", {"model": _GATE12_MODEL, "lookback_days": 4})
+                assert cfg_resp.status == 200, await cfg_resp.text()
+                assert (await cfg_resp.json())["data"]["config"]["summarizer"]["model"] == _GATE12_MODEL
+                assert load_collector_config(cfg_path).model == _GATE12_MODEL
+                assert load_collector_config(cfg_path).console_privacy_mode == "standard"
+
+                hub_dump = _dump_hub_sqlite_text(app["db"])
+                for marker in (_GATE12_NOTE, _GATE12_DRAFT, _GATE12_SCAN, _GATE12_MODEL, str(fake_home)):
+                    assert marker not in hub_dump, marker
+
+                private_resp = await call("collector.reports.get", {"kind": "daily_private"})
+                assert private_resp.status == 403
+                assert (await private_resp.json())["error_code"] == "PRIVACY_MODE_RESTRICTED"
+                qa_resp = await call(
+                    "collector.qa.ask",
+                    {"question": _GATE12_NOTE, "scope": "owner", "use_llm": False},
+                )
+                assert qa_resp.status == 403
+                assert (await qa_resp.json())["error_code"] == "PRIVACY_MODE_RESTRICTED"
+                for bad_params in (
+                    {"privacy_mode": "full_owner"},
+                    {"console_privacy_mode": "full_owner"},
+                    {"console": {"privacy_mode": "full_owner"}},
+                    {"lookback_days": 9, "privacy_mode": "full_owner"},
+                ):
+                    denied = await call("collector.config.update", bad_params)
+                    assert denied.status == 403
+                    assert (await denied.json())["error_code"] == "PRIVACY_MODE_RESTRICTED"
+                assert svc.privacy_mode == "standard"
+                persisted = load_collector_config(cfg_path)
+                assert persisted.console_privacy_mode == "standard"
+                assert persisted.model == _GATE12_MODEL
+                assert persisted.lookback_days == 4
+                hub_after = _dump_hub_sqlite_text(app["db"])
+                for marker in (_GATE12_NOTE, _GATE12_DRAFT, _GATE12_SCAN, _GATE12_MODEL):
+                    assert marker not in hub_after
+            finally:
+                daemon.stop()
+                daemon_task.cancel()
+                try:
+                    await daemon_task
+                except asyncio.CancelledError:
+                    pass
+                await owner.close()
+
+    asyncio.run(run())
+

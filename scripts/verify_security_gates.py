@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +46,8 @@ _GATES = (
     "test_gate08_colleague_cannot_trigger_sandbox_prep_worktree",
     "test_gate09_reconnect_over_50_failure_no_cursor_advance_and_idempotency",
     "test_gate10_revoked_permissions_block_queued_and_active_sessions",
+    "test_gate11_console_strictly_bound_to_real_owner_no_impersonation",
+    "test_gate12_console_zero_hub_persistence_and_standard_privacy_guard",
 )
 
 
@@ -127,7 +130,9 @@ def run_web_build() -> tuple[str, int]:
     if not modules.is_dir():
         print("[SKIP] web/node_modules is absent; npm build not run")
         return "SKIP", 0
-    command = ["npm", "--prefix", "web", "run", "build"]
+    # Windows 上 npm 多为 npm.cmd；which 失败时回退到 PATH 中的 npm，兼容 macOS/Linux。
+    npm_bin = shutil.which("npm") or "npm"
+    command = [npm_bin, "--prefix", "web", "run", "build"]
     print("+", " ".join(command), flush=True)
     completed = subprocess.run(command, cwd=str(ROOT), text=True)
     if completed.returncode != 0:
@@ -162,7 +167,7 @@ def main() -> int:
     print("== 4. web build ==")
     web_status, web_code = run_web_build()
 
-    print("== 10-gate summary ==")
+    print("== 12-gate summary ==")
     failed = False
     for index, name in enumerate(_GATES, start=1):
         mark = gates[name]
