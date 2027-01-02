@@ -333,6 +333,7 @@ def _find_posix_shell() -> Optional[str]:
 def test_install_daemon_sh_placeholders_and_syntax() -> None:
     """安装脚本必须保留 WP-1 占位符，并在本机有 bash/sh 时通过 -n。"""
     script = ROOT / "scripts" / "install_daemon.sh"
+    assert b"\r" not in script.read_bytes(), "install_daemon.sh 必须使用 LF 换行符"
     text = script.read_text(encoding="utf-8")
     required = [
         'HUB_URL="${AGENTHUB_URL:-__AGENTHUB_BASE_URL__}"',
@@ -404,7 +405,8 @@ def test_install_daemon_ps1_placeholders_and_ast() -> None:
     for token in required:
         assert token in text
     powershell = shutil.which("powershell") or shutil.which("pwsh")
-    assert powershell
+    if powershell is None:
+        pytest.skip("本机没有 PowerShell/pwsh，跳过 AST 语法检查")
     # -Command 会吃掉后续参数，路径必须写进命令字符串，不能依赖 $args。
     quoted = str(script).replace("'", "''")
     checker = (

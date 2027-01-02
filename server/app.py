@@ -2320,6 +2320,8 @@ def create_app(
             .replace("__INSTALL_SERVICE__", install_service)
             .replace("__NO_COLLECTOR__", no_collector)
         )
+        if script_filename.endswith(".sh"):
+            rendered = rendered.replace("\r\n", "\n")
         return web.Response(
             text=rendered,
             content_type=content_type,
