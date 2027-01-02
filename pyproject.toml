@@ -17,6 +17,9 @@ dev = [
 [project.scripts]
 agenthub-server = "server.app:main"
 agenthub-daemon = "daemon.agent_daemon:main"
+# 官方单机多 Bot 入口：管理命令走 daemon.cli，常驻进程走 daemon.supervisor。
+agenthub = "daemon.cli:main"
+agenthub-supervisor = "daemon.supervisor:main"
 
 [tool.uv]
 package = false
