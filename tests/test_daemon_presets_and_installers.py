@@ -1,5 +1,5 @@
 # 文件用途：校验 grok/muse 预设、{prompt_file} 清理，以及免 Clone 安装脚本语法。
-# 主要内容：主人/同事命令构造、沙盒环境裁剪、--agent-config 回退、sh -n 与 PowerShell AST。
+# 主要内容：主人/同事命令构造、沙盒环境裁剪、--agent-config 回退、Route A 安装器不变量、bash -n 与 PowerShell AST。
 
 from __future__ import annotations
 
@@ -331,7 +331,7 @@ def _find_posix_shell() -> Optional[str]:
 
 
 def test_install_daemon_sh_placeholders_and_syntax() -> None:
-    """安装脚本必须保留 WP-1 占位符，并在本机有 bash/sh 时通过 -n。"""
+    """安装脚本必须保留 WP-1 占位符与 Route A 不变量，并通过 bash -n。"""
     script = ROOT / "scripts" / "install_daemon.sh"
     assert b"\r" not in script.read_bytes(), "install_daemon.sh 必须使用 LF 换行符"
     text = script.read_text(encoding="utf-8")
@@ -360,6 +360,15 @@ def test_install_daemon_sh_placeholders_and_syntax() -> None:
         "--agent-config",
         "已实时连入 AgentHub 并由后台常驻守护！",
         "runtime/current",
+        "active.json",
+        "versions",
+        "If-None-Match",
+        "ETag",
+        "reload.trigger",
+        "python -m daemon.cli",
+        "~/.local/bin/agenthub",
+        "fun.agenthub.supervisor",
+        "agenthub-supervisor.service",
     ]
     for token in required:
         assert token in text
@@ -371,7 +380,7 @@ def test_install_daemon_sh_placeholders_and_syntax() -> None:
 
 
 def test_install_daemon_ps1_placeholders_and_ast() -> None:
-    """PowerShell 安装脚本必须保留占位符，且 Parser.ParseFile 报告 0 个语法错误。"""
+    """PowerShell 安装脚本必须保留占位符与 Route A 不变量，且 Parser.ParseFile 报告 0 个语法错误。"""
     script = ROOT / "scripts" / "install_daemon.ps1"
     text = script.read_text(encoding="utf-8")
     required = [
@@ -382,6 +391,7 @@ def test_install_daemon_ps1_placeholders_and_ast() -> None:
         "__NO_COLLECTOR__",
         "conhost.exe",
         "--headless",
+        "conhost.exe --headless",
         "<LogonTrigger>",
         "<LogonType>InteractiveToken</LogonType>",
         "<RunLevel>LeastPrivilege</RunLevel>",
@@ -401,9 +411,19 @@ def test_install_daemon_ps1_placeholders_and_ast() -> None:
         "已实时连入 AgentHub 并由后台常驻守护！",
         "daemon-bundle.tar.gz",
         "uv",
+        "active.json",
+        "versions",
+        "If-None-Match",
+        "ETag",
+        "reload.trigger",
+        "agenthub.cmd",
+        "AgentHub-Host",
+        "python -m daemon.cli",
     ]
     for token in required:
         assert token in text
+    # 不得无条件删除可能被 Bot #1 锁住的 runtime\\current。
+    assert "Remove-Item -LiteralPath $Current -Recurse -Force" not in text
     powershell = shutil.which("powershell") or shutil.which("pwsh")
     if powershell is None:
         pytest.skip("本机没有 PowerShell/pwsh，跳过 AST 语法检查")
