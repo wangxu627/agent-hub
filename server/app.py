@@ -2539,6 +2539,10 @@ def create_app(
                 f"   ```\n"
                 f"2. 在你的平台（如 Grok Bot Routine / OpenClaw / Claude Routine / Dots / 自定义 Webhook）创建接收 `POST` 的 Webhook 触发器，"
                 f"获取公网 `https://` 回调地址（与可选 Bearer Key）。\n"
+                f"   - 若平台使用 HMAC 签名校验，AgentHub 会在请求中附带：\n"
+                f"     - 请求头 `X-Webhook-Signature`: `t=<unix_seconds>,v1=<hmac_sha256_hex>`（Stripe 风格，计算方式 `HMAC-SHA256(signing_secret, f\"{{t}}.{{raw_body}}\")`）\n"
+                f"     - 请求头 `X-AgentHub-Timestamp`: `<unix_seconds>` 与 `X-AgentHub-Signature`: `sha256=<hmac_sha256_hex>`\n"
+                f"   - 若平台使用 Bearer Token 鉴权，可在下方追加 `--secret \"<你的WebhookKey>\"`（AgentHub 会发送 `Authorization: Bearer <key>`）。\n"
                 f"3. 将回调地址注册回 AgentHub 并立即做连通性测试：\n"
                 f"   ```sh\n"
                 f'   python3 ~/.agenthub/bot_cli.py wake set --kind {wake_kind} --url "https://<你的公网Webhook地址>" --signed\n'
