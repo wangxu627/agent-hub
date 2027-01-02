@@ -23,6 +23,9 @@ VERIFIED_COLLEAGUE_TOOLS: Dict[str, str] = {
     "omp": "zero_tools",
     "codex": "os_sandbox",
     "codebuddy": "os_sandbox",
+    # grok / muse 靠原生只读旗标同时关掉文件、shell 与网页工具，可按 zero_tools 放行。
+    "grok": "zero_tools",
+    "muse": "zero_tools",
 }
 
 _TOOL_AUTH_ENV: Dict[str, tuple[str, ...]] = {
@@ -30,6 +33,9 @@ _TOOL_AUTH_ENV: Dict[str, tuple[str, ...]] = {
     "codebuddy": ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
     "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
     "omp": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
+    # 只保留该 CLI 自己的鉴权变量，其余密钥由 build_sanitized_env 丢弃。
+    "grok": ("XAI_API_KEY", "GROK_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
+    "muse": ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
 }
 
 _PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
