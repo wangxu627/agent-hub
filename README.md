@@ -121,3 +121,16 @@ uv run python -m server.todo_cli progress <TASK_ID> --agent claude-coder --pct 6
 uv run python -m server.todo_cli complete <TASK_ID> --agent claude-coder --note "已修复并验证通过" --artifact "server/app.py"
 ```
 
+## 6. 安全边界与生产部署
+
+> 安全规格：[docs/AGENTHUB_SECURITY_DEV_SPEC.md](docs/AGENTHUB_SECURITY_DEV_SPEC.md) | 改造总结与部署指南：[docs/SECURITY_HARDENING_AND_DEPLOYMENT.md](docs/SECURITY_HARDENING_AND_DEPLOYMENT.md)
+
+- **默认密码鉴权**：服务端默认以 `AGENTHUB_AUTH_MODE=password` 启动（可通过 `AGENTHUB_ADMIN_PASSWORD` 指定 `@me` 管理员初始密码），所有房间、聊天记录、审计日志、Team Todo 接口与 WebSocket 均按会话身份与房间作用域隔离。
+- **双轴权限与 4D 沙盒**：Daemon 对非主人/群聊触发强制收敛至公开沙盒只读范围，并在 macOS（`sandbox-exec`）/ Linux（`bwrap`）下限制可读路径、环境变量与内网访问；原始采集（L0）与工作账本（L1）默认私密，需经主人确认才发布至 `~/.agenthub/public_sandbox/published/`。
+- **零 Token 安全验收**：
+  ```bash
+  uv run python scripts/verify_security_gates.py
+  ```
+- **线上部署入口**：当前已部署至 `app.wxioi.fun`（公网 HTTPS/WSS 端口 `20191` → 后端 `127.0.0.1:20192`，PM2 + `nginx:1.29-alpine` TLS 反代），详细架构与运维流程见 [docs/SECURITY_HARDENING_AND_DEPLOYMENT.md](docs/SECURITY_HARDENING_AND_DEPLOYMENT.md)。
+
+
