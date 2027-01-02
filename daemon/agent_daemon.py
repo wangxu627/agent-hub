@@ -32,6 +32,7 @@ from urllib.parse import urlparse, urlunparse
 
 import aiohttp
 
+from .collector_service import CollectorService
 from .sandbox_runner import SandboxRunner, SandboxUnavailableError, load_published_markdown
 from .share_policy import (
     PUBLIC_CHANNEL_GUARD,
@@ -1447,6 +1448,9 @@ class PersistentAgentDaemon:
         public_sandbox_cfg: Optional[Dict[str, Any]] = None,
         share_policy: Optional[SharePolicy] = None,
         privacy_file: Optional[str] = None,
+        no_collector: bool = False,
+        console_cfg: Optional[Dict[str, Any]] = None,
+        collector_service: Optional[CollectorService] = None,
     ) -> None:
         self.hub_ws_url = normalize_hub_ws_url(hub_ws_url)
         self.token = token
@@ -1458,7 +1462,9 @@ class PersistentAgentDaemon:
         self.work_ledger_cfg = work_ledger_cfg or {}
         self.cloud_fallback_cfg = cloud_fallback_cfg or {}
         self.collector_cfg = collector_cfg or {}
+        self.console_cfg = console_cfg or {}
         self.public_sandbox_cfg = public_sandbox_cfg or {}
+        self.no_collector = bool(no_collector)
         self.agent_info: Dict[str, Any] = {}
         self.share_policy = share_policy or SharePolicy(
             privacy_file=privacy_file,
@@ -1472,6 +1478,29 @@ class PersistentAgentDaemon:
         self._load_cursor_state()
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self._stop_event = asyncio.Event()
+        self._active_ws: Optional[aiohttp.ClientWebSocketResponse] = None
+
+        if collector_service is not None:
+            self.collector_service: Optional[CollectorService] = collector_service
+            if self.collector_service._event_cb is None:
+                self.collector_service._event_cb = self._emit_console_event
+            if self.collector_service._meta_update_cb is None:
+                self.collector_service._meta_update_cb = self._emit_console_meta_update
+            if self.collector_service._sync_summary_cb is None:
+                self.collector_service._sync_summary_cb = self._sync_cloud_fallback_summary
+        elif not self.no_collector and self.collector_cfg.get("enabled", True) is not False:
+            self.collector_service = CollectorService(
+                hub_ws_url=self.hub_ws_url,
+                collector_overrides=self.collector_cfg,
+                console_overrides=self.console_cfg,
+                public_sandbox_dir=self._public_sandbox_dir(),
+                privacy_file=privacy_file,
+                event_cb=self._emit_console_event,
+                meta_update_cb=self._emit_console_meta_update,
+                sync_summary_cb=self._sync_cloud_fallback_summary,
+            )
+        else:
+            self.collector_service = None
 
         # Debounce buffers are split by sender and permission. The room lock stays per room.
         self._room_buffers: Dict[BatchKey, List[Dict[str, Any]]] = {}
@@ -1921,15 +1950,15 @@ class PersistentAgentDaemon:
             return None
         return {"summary": redacted, "source": "confirmed_public_sandbox"}
 
-    async def _sync_cloud_fallback_summary(self) -> None:
+    async def _sync_cloud_fallback_summary(self) -> bool:
         if not self.cloud_fallback_cfg or not self.cloud_fallback_cfg.get("sync_summary"):
-            return
+            return False
         agent_id = (self.agent_info or {}).get("id")
         if not agent_id:
-            return
+            return False
         payload = self.build_confirmed_public_summary()
         if not payload:
-            return
+            return False
         base_url = self._ws_to_http_base(self.hub_ws_url)
         url = f"{base_url}/api/agents/{agent_id}/summary"
         try:
@@ -1945,8 +1974,98 @@ class PersistentAgentDaemon:
                             f"[Daemon] Synced confirmed public summary to hub ({len(payload['summary'])} chars)",
                             flush=True,
                         )
+                        return True
+                    return False
         except Exception as exc:
             print(f"[Daemon] Summary sync failed: {exc}", file=sys.stderr, flush=True)
+            return False
+
+    def _build_hello_payload(self) -> Dict[str, Any]:
+        if self.collector_service is not None and self.collector_service.is_console_active():
+            capabilities = self.collector_service.get_capabilities()
+            console_meta: Optional[Dict[str, Any]] = self.collector_service.get_console_meta()
+        else:
+            capabilities = ["chat"]
+            console_meta = None
+        return {
+            "type": "hello",
+            "adapter": self.adapter.name,
+            "cursors": self.cursors,
+            "capabilities": capabilities,
+            "console_meta": console_meta,
+        }
+
+    async def _emit_console_event(self, payload: Dict[str, Any]) -> None:
+        ws = self._active_ws
+        if ws is None or ws.closed:
+            return
+        frame = {
+            "type": "console.event",
+            "agent_id": self._agent_id(),
+            **payload,
+        }
+        try:
+            await ws.send_json(frame)
+        except Exception:
+            pass
+
+    async def _emit_console_meta_update(self, console_meta: Dict[str, Any]) -> None:
+        ws = self._active_ws
+        if ws is None or ws.closed:
+            return
+        try:
+            await ws.send_json(
+                {
+                    "type": "console.meta.update",
+                    "console_meta": console_meta,
+                }
+            )
+        except Exception:
+            pass
+
+    async def _handle_console_rpc_request(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        event: Dict[str, Any],
+    ) -> None:
+        req_id = str(event.get("req_id") or "").strip()
+        if not req_id:
+            return
+        verified_owner_id = str(event.get("verified_owner_id") or "").strip()
+        known_owner_id = str((self.agent_info or {}).get("owner_id") or "").strip()
+        if not verified_owner_id or (known_owner_id and verified_owner_id != known_owner_id):
+            resp: Dict[str, Any] = {
+                "ok": False,
+                "error_code": "NOT_AGENT_OWNER",
+                "error": "仅允许管理本人名下的工作助手",
+            }
+        elif self.collector_service is None or not self.collector_service.is_console_active():
+            resp = {
+                "ok": False,
+                "error_code": "CONSOLE_DISABLED",
+                "error": "该工作助手未启用个人工作台服务",
+            }
+        else:
+            action = str(event.get("action") or "").strip()
+            params = event.get("params") if isinstance(event.get("params"), dict) else {}
+            resp = await self.collector_service.handle_rpc(action, params)
+
+        if ws.closed:
+            return
+        frame: Dict[str, Any] = {
+            "type": "console.rpc.response",
+            "req_id": req_id,
+            "ok": bool(resp.get("ok")),
+        }
+        if frame["ok"]:
+            frame["data"] = resp.get("data")
+        else:
+            frame["error_code"] = str(resp.get("error_code") or "RPC_ERROR")
+            frame["error"] = str(resp.get("error") or "工作台执行失败")
+        try:
+            await ws.send_json(frame)
+        except Exception:
+            pass
 
     async def _refresh_work_ledger_async(self) -> None:
         if not self.work_ledger_cfg or not self.work_ledger_cfg.get("enabled"):
@@ -2021,70 +2140,78 @@ class PersistentAgentDaemon:
             flush=True,
         )
         asyncio.create_task(self._refresh_work_ledger_async())
-        if self.collector_cfg.get("enabled") and self.collector_cfg.get("auto_run"):
-            asyncio.create_task(self._collector_daemon_loop())
+        if self.collector_service is not None:
+            await self.collector_service.start()
 
-        while not self._stop_event.is_set():
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.ws_connect(url, heartbeat=20.0) as ws:
-                        backoff = 1.0
-                        print("[Daemon] WebSocket connected!", flush=True)
-                        hb_task = asyncio.create_task(self._heartbeat_loop(ws))
-                        try:
-                            async for raw in ws:
-                                if raw.type == aiohttp.WSMsgType.TEXT:
-                                    event = json.loads(raw.data)
-                                    etype = event.get("type")
-                                    if etype == "welcome":
-                                        self.agent_info = event["agent"]
-                                        rooms = event.get("rooms") or []
-                                        print(
-                                            f"[Daemon] Online as @{self.agent_info['handle']} "
-                                            f"({self.agent_info['display_name']}) | rooms={rooms}",
-                                            flush=True,
-                                        )
-                                        asyncio.create_task(self._sync_cloud_fallback_summary())
-                                        await ws.send_json(
-                                            {"type": "hello", "adapter": self.adapter.name, "cursors": self.cursors}
-                                        )
-                                    elif etype == "replay.done":
-                                        cnt = event.get("replayed_count", 0)
-                                        if cnt:
-                                            print(f"[Daemon] Replayed {cnt} missed message(s).", flush=True)
-                                    elif etype == "message.created":
-                                        self._enqueue_message_event(ws, event)
-                                elif raw.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                                    break
-                        finally:
-                            hb_task.cancel()
-            except aiohttp.WSServerHandshakeError as exc:
-                if exc.status in (401, 403):
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        async with session.ws_connect(url, heartbeat=20.0) as ws:
+                            self._active_ws = ws
+                            backoff = 1.0
+                            print("[Daemon] WebSocket connected!", flush=True)
+                            hb_task = asyncio.create_task(self._heartbeat_loop(ws))
+                            try:
+                                async for raw in ws:
+                                    if raw.type == aiohttp.WSMsgType.TEXT:
+                                        event = json.loads(raw.data)
+                                        etype = event.get("type")
+                                        if etype == "welcome":
+                                            self.agent_info = event["agent"]
+                                            rooms = event.get("rooms") or []
+                                            print(
+                                                f"[Daemon] Online as @{self.agent_info['handle']} "
+                                                f"({self.agent_info['display_name']}) | rooms={rooms}",
+                                                flush=True,
+                                            )
+                                            asyncio.create_task(self._sync_cloud_fallback_summary())
+                                            await ws.send_json(self._build_hello_payload())
+                                        elif etype == "replay.done":
+                                            cnt = event.get("replayed_count", 0)
+                                            if cnt:
+                                                print(f"[Daemon] Replayed {cnt} missed message(s).", flush=True)
+                                        elif etype == "message.created":
+                                            self._enqueue_message_event(ws, event)
+                                        elif etype == "console.rpc.request":
+                                            asyncio.create_task(self._handle_console_rpc_request(ws, event))
+                                    elif raw.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                        break
+                            finally:
+                                if self._active_ws is ws:
+                                    self._active_ws = None
+                                hb_task.cancel()
+                except aiohttp.WSServerHandshakeError as exc:
+                    if exc.status in (401, 403):
+                        print(
+                            f"[Daemon 错误] Token 认证被服务端拒绝 (HTTP {exc.status})！\n"
+                            f"请确认服务端正在使用包含该 Agent 的数据库，或在网页中重新注册 Bot 获取最新 Token。",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
                     print(
-                        f"[Daemon 错误] Token 认证被服务端拒绝 (HTTP {exc.status})！\n"
-                        f"请确认服务端正在使用包含该 Agent 的数据库，或在网页中重新注册 Bot 获取最新 Token。",
+                        f"[Daemon] Handshake failed ({exc}). Reconnecting in {backoff:.1f}s...",
                         file=sys.stderr,
                         flush=True,
                     )
+                except asyncio.CancelledError:
                     break
-                print(
-                    f"[Daemon] Handshake failed ({exc}). Reconnecting in {backoff:.1f}s...",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                print(
-                    f"[Daemon] Connection failed ({exc}). Reconnecting in {backoff:.1f}s...",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                except Exception as exc:
+                    print(
+                        f"[Daemon] Connection failed ({exc}). Reconnecting in {backoff:.1f}s...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-            if self._stop_event.is_set():
-                break
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2.0, 30.0)
+                if self._stop_event.is_set():
+                    break
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
+        finally:
+            self._active_ws = None
+            if self.collector_service is not None:
+                await self.collector_service.stop()
 
 
 def _derive_session_file(args: argparse.Namespace) -> str:
@@ -2145,7 +2272,13 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
 def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Parse CLI args with optional --config YAML; CLI flags always take precedence over YAML."""
     parser = argparse.ArgumentParser(description="AgentHub Persistent Agent Daemon (Zero-Polling)")
-    parser.add_argument("--config", default=None, help="Path to agent.yaml configuration file")
+    parser.add_argument(
+        "--config",
+        "--agent-config",
+        dest="config",
+        default=None,
+        help="Path to agent.yaml configuration file",
+    )
     parser.add_argument("--hub", default=argparse.SUPPRESS, help="Hub WebSocket URL")
     parser.add_argument("--token", default=argparse.SUPPRESS, help="Agent token")
     parser.add_argument("--adapter", choices=["demo", "cli", "openai", "gemini"], default=argparse.SUPPRESS)
@@ -2192,6 +2325,12 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
     parser.add_argument("--model", default=argparse.SUPPRESS)
     parser.add_argument("--system-prompt", default=argparse.SUPPRESS)
     parser.add_argument("--cursor-file", default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--no-collector",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Disable embedded CollectorService and Web personal console capabilities",
+    )
     cli_ns = parser.parse_args(argv)
 
     cfg: Dict[str, Any] = load_yaml_config(cli_ns.config) if cli_ns.config else {}
@@ -2216,6 +2355,7 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
         "model": cfg.get("model", "gpt-4o-mini"),
         "system_prompt": cfg.get("system_prompt", ""),
         "cursor_file": cfg.get("cursor_file", None),
+        "no_collector": bool(cfg.get("no_collector", False)),
     }
 
     for key, default_val in defaults.items():
@@ -2228,6 +2368,7 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
     cli_ns.persona_cfg = cfg.get("persona") if isinstance(cfg.get("persona"), dict) else None
     cli_ns.work_ledger_cfg = cfg.get("work_ledger") if isinstance(cfg.get("work_ledger"), dict) else {}
     cli_ns.collector_cfg = cfg.get("collector") if isinstance(cfg.get("collector"), dict) else {}
+    cli_ns.console_cfg = cfg.get("console") if isinstance(cfg.get("console"), dict) else {}
     cli_ns.permissions_cfg = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
     cli_ns.async_ack_cfg = cfg.get("async_ack") if isinstance(cfg.get("async_ack"), dict) else {}
     cli_ns.worktree_cfg = cfg.get("worktree") if isinstance(cfg.get("worktree"), dict) else {}
@@ -2254,6 +2395,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         collector_cfg=getattr(args, "collector_cfg", {}),
         public_sandbox_cfg=getattr(args, "public_sandbox_cfg", {}),
         privacy_file=(getattr(args, "share_policy_cfg", {}) or {}).get("privacy_file"),
+        no_collector=bool(getattr(args, "no_collector", False)),
+        console_cfg=getattr(args, "console_cfg", {}),
     )
     try:
         asyncio.run(daemon.run_forever())

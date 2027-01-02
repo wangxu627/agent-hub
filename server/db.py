@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -326,6 +327,29 @@ class Database:
                 "SELECT participant_id FROM room_members WHERE room_id = ?", (item["id"],)
             ).fetchall()
             item["member_ids"] = [m["participant_id"] for m in mrows]
+            last_row = self.conn.execute(
+                """
+                SELECT seq, sender_name, sender_kind, content, created_at
+                FROM messages
+                WHERE room_id = ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (item["id"],),
+            ).fetchone()
+            if last_row:
+                preview = re.sub(r"\s+", " ", str(last_row["content"] or "")).strip()
+                if len(preview) > 80:
+                    preview = preview[:79] + "…"
+                item["last_message"] = {
+                    "seq": int(last_row["seq"]),
+                    "sender_name": str(last_row["sender_name"]),
+                    "sender_kind": str(last_row["sender_kind"]),
+                    "content_preview": preview,
+                    "created_at": float(last_row["created_at"]),
+                }
+            else:
+                item["last_message"] = None
             rooms.append(item)
         return rooms
 

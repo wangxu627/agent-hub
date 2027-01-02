@@ -14,12 +14,16 @@ persona:
   role: "客户端与全栈工程师"
   reporting_style: "简洁、条理清晰、先给结论再列进展与风险"
 
-# 本地多源工作记忆收集器（推荐配合 `python -m daemon.collector --init / --daemon / --gui` 使用）
+# 本地多源工作记忆收集器与网页个人工作台 (/console)
+# 单进程运行 `uv run python -m daemon.agent_daemon --config agent.yaml` 即可同时提供群聊助手与个人工作台
 collector:
   enabled: true
   data_dir: "~/.agenthub/collector"
   lookback_days: 3
-  auto_run: false             # true=由 agent_daemon 内置周期采集；false=读取独立收集器/桌面端写入的 memory.db
+  auto_run: false             # true=由 agent_daemon 内置周期采集（自动抢占 .scheduler.lock）；false=仅响应网页手动触发或 CLI 子命令
+  console:
+    enabled: true             # 是否向主人网页 /console 暴露个人工作台能力（collector_v1 / sandbox_v1）
+    privacy_mode: "standard"  # standard(默认：远端 Hub 拦截 daily_private 与 owner 全量问答，本机回环放行) | full_owner(显式允许远端读取私密备忘与 owner 问答) | disabled(关闭工作台)
 
 work_ledger:
   enabled: true

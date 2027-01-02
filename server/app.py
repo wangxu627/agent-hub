@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import errno
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -28,6 +29,10 @@ OFFLINE_WRITE_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+class _AgentDisconnectedError(RuntimeError):
+    """Raised when an agent disconnects while console RPCs are awaiting response."""
+
+
 @dataclass
 class AgentSession:
     agent_id: str
@@ -39,6 +44,8 @@ class AgentSession:
     status_room_id: Optional[str] = None
     status_detail: str = ""
     adapter_name: str = "unknown"
+    capabilities: List[str] = field(default_factory=lambda: ["chat"])
+    console_meta: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -56,7 +63,18 @@ class ChatHub:
         self.db = db
         self.user_sessions: List[UserSocketSession] = []
         self.agent_sessions: Dict[str, AgentSession] = {}
+        self.pending_console_rpcs: Dict[str, tuple[str, asyncio.Future[Dict[str, Any]]]] = {}
         self._message_actors: Dict[int, str] = {}
+
+    def fail_pending_rpcs_for_agent(self, agent_id: str) -> None:
+        to_remove = [rid for rid, (aid, _fut) in self.pending_console_rpcs.items() if aid == agent_id]
+        for rid in to_remove:
+            entry = self.pending_console_rpcs.pop(rid, None)
+            if entry is None:
+                continue
+            _, fut = entry
+            if not fut.done():
+                fut.set_exception(_AgentDisconnectedError("agent disconnected"))
 
     @staticmethod
     def extract_mentions(content: str, members: Optional[List[Dict[str, Any]]] = None) -> List[str]:
@@ -82,12 +100,17 @@ class ChatHub:
         for room in self.db.list_rooms_for_participant(user_id):
             visible_ids.update(room.get("member_ids") or [])
         return [
-            self.sanitize_participant(p)
+            self.sanitize_participant(p, viewer_user_id=user_id)
             for p in self.db.list_participants()
             if p["id"] in visible_ids
         ]
 
-    def sanitize_participant(self, p: Dict[str, Any], include_token: bool = False) -> Dict[str, Any]:
+    def sanitize_participant(
+        self,
+        p: Dict[str, Any],
+        include_token: bool = False,
+        viewer_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         item = dict(p)
         raw_pw_hash = item.pop("password_hash", None)
         item["is_admin"] = bool(item.get("is_admin"))
@@ -104,9 +127,20 @@ class ChatHub:
             item["connected_at"] = sess.connected_at if sess else None
             item["last_heartbeat"] = sess.last_heartbeat if sess else None
             item["adapter_name"] = sess.adapter_name if sess else None
+            owner_id = str(item.get("owner_id") or "").strip()
+            if viewer_user_id and owner_id and viewer_user_id == owner_id:
+                item["capabilities"] = list(sess.capabilities) if sess else []
+                item["console_meta"] = (
+                    dict(sess.console_meta) if (sess and isinstance(sess.console_meta, dict)) else None
+                )
+            else:
+                item.pop("capabilities", None)
+                item.pop("console_meta", None)
         else:
             item["online"] = True
             item["status"] = "online"
+            item.pop("capabilities", None)
+            item.pop("console_meta", None)
         return item
     def _is_user_session_valid(self, sess: UserSocketSession) -> Optional[Dict[str, Any]]:
         if sess.ws.closed:
@@ -545,9 +579,28 @@ def create_app(
     app["db"] = db
     app["hub"] = hub
     app["auth_mode"] = resolved_auth_mode
+    app["console_rpc_timeout"] = 20.0
 
     web_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web"))
     web_dist_dir = os.path.join(web_dir, "dist")
+    web_public_dir = os.path.join(web_dir, "public")
+
+    def _resolve_web_static_file(*parts: str) -> Optional[Path]:
+        for seg in parts:
+            if not seg or seg in (".", "..") or "/" in seg or "\\" in seg or "\x00" in seg:
+                return None
+        for root_str in (web_dist_dir, web_public_dir):
+            root = Path(root_str)
+            if not root.is_dir():
+                continue
+            try:
+                root_resolved = root.resolve(strict=True)
+                cand = root_resolved.joinpath(*parts).resolve(strict=True)
+                if cand.is_relative_to(root_resolved) and cand.is_file():
+                    return cand
+            except (OSError, ValueError):
+                continue
+        return None
 
     def _extract_session_token(request: web.Request) -> str:
         token = request.cookies.get(SESSION_COOKIE_NAME) or ""
@@ -589,6 +642,46 @@ def create_app(
         target = dist_index if os.path.isfile(dist_index) else os.path.join(web_dir, "index.html")
         with open(target, "rb") as f:
             return web.Response(body=f.read(), content_type="text/html", charset="utf-8")
+
+    async def serve_manifest(_: web.Request) -> web.Response:
+        target = _resolve_web_static_file("manifest.webmanifest")
+        if target is None:
+            return web.Response(status=404, text="manifest.webmanifest not found")
+        return web.Response(body=target.read_bytes(), content_type="application/manifest+json")
+
+    async def serve_sw(_: web.Request) -> web.Response:
+        target = _resolve_web_static_file("sw.js")
+        if target is None:
+            return web.Response(
+                status=404,
+                text="sw.js not found",
+                headers={
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Service-Worker-Allowed": "/",
+                },
+            )
+        return web.Response(
+            body=target.read_bytes(),
+            content_type="application/javascript",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Service-Worker-Allowed": "/",
+            },
+        )
+
+    async def serve_favicon(_: web.Request) -> web.Response:
+        target = _resolve_web_static_file("favicon.svg")
+        if target is None:
+            return web.Response(status=404, text="favicon.svg not found")
+        return web.Response(body=target.read_bytes(), content_type="image/svg+xml")
+
+    async def serve_icon(request: web.Request) -> web.Response:
+        name = request.match_info.get("name") or ""
+        target = _resolve_web_static_file("icons", name)
+        if target is None:
+            return web.Response(status=404, text="icon not found")
+        ctype, _ = mimetypes.guess_type(target.name)
+        return web.Response(body=target.read_bytes(), content_type=ctype or "application/octet-stream")
 
     async def get_bootstrap(request: web.Request) -> web.Response:
         current_user = _get_session_user(request)
@@ -780,6 +873,7 @@ def create_app(
         await hub.disconnect_user_sessions(target_id, reason=b"Account deleted")
         for aid in deleted_agent_ids:
             sess = hub.agent_sessions.pop(aid, None)
+            hub.fail_pending_rpcs_for_agent(aid)
             if sess and not sess.ws.closed:
                 try:
                     await sess.ws.close(code=4001, message=b"Owner account deleted")
@@ -950,7 +1044,10 @@ def create_app(
             return web.json_response({"error": str(exc)}, status=400)
         await hub.broadcast_presence()
         await hub.broadcast_rooms()
-        return web.json_response({"agent": hub.sanitize_participant(agent, include_token=True)}, status=201)
+        return web.json_response(
+            {"agent": hub.sanitize_participant(agent, include_token=True, viewer_user_id=user["id"])},
+            status=201,
+        )
 
     async def create_human(request: web.Request) -> web.Response:
         if resolved_auth_mode == "password":
@@ -986,7 +1083,7 @@ def create_app(
             return web.json_response({"error": "agent not found"}, status=404)
         if agent.get("owner_id") != user["id"]:
             return web.json_response({"error": "无权查看他人 Bot 的接入凭证"}, status=403)
-        return web.json_response({"agent": hub.sanitize_participant(agent, include_token=True)})
+        return web.json_response({"agent": hub.sanitize_participant(agent, include_token=True, viewer_user_id=user["id"])})
 
     async def delete_agent(request: web.Request) -> web.Response:
         user, err_resp = _require_auth_user(request)
@@ -999,6 +1096,7 @@ def create_app(
         if agent.get("owner_id") != user["id"]:
             return web.json_response({"error": "无权删除他人名下的 Bot"}, status=403)
         sess = hub.agent_sessions.pop(agent_id, None)
+        hub.fail_pending_rpcs_for_agent(agent_id)
         if sess and not sess.ws.closed:
             try:
                 await sess.ws.close(code=4001, message=b"Agent deleted")
@@ -1030,7 +1128,7 @@ def create_app(
         if not updated:
             return web.json_response({"error": "not found"}, status=404)
         await hub.broadcast_presence()
-        return web.json_response({"agent": hub.sanitize_participant(updated)})
+        return web.json_response({"agent": hub.sanitize_participant(updated, viewer_user_id=user["id"])})
 
     async def put_agent_summary(request: web.Request) -> web.Response:
         agent_id = request.match_info["agent_id"]
@@ -1183,6 +1281,112 @@ def create_app(
         logs = db.list_audit_logs(owner_id=owner_id, limit=limit)
         return web.json_response({"audit_logs": logs})
 
+    async def list_console_agents(request: web.Request) -> web.Response:
+        # Iron rule: strictly bind to real authenticated session user (never _resolve_acting_human).
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        owned = db.list_agents_by_owner(user["id"])
+        agents = [hub.sanitize_participant(a, viewer_user_id=user["id"]) for a in owned]
+        return web.json_response({"agents": agents})
+
+    async def console_agent_rpc(request: web.Request) -> web.Response:
+        # Iron rule: strictly bind to real authenticated session user (no admin impersonation).
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        agent_id = request.match_info["agent_id"]
+        agent = db.get_participant_by_id(agent_id)
+        if not agent or agent.get("kind") != "agent":
+            return web.json_response(
+                {"error": "工作助手不存在", "error_code": "AGENT_NOT_FOUND"},
+                status=404,
+            )
+        if (agent.get("owner_id") or "") != user["id"]:
+            return web.json_response(
+                {"error": "仅允许管理本人名下的工作助手", "error_code": "NOT_AGENT_OWNER"},
+                status=403,
+            )
+        sess = hub.agent_sessions.get(agent_id)
+        if not sess or sess.ws.closed:
+            return web.json_response(
+                {"error": "该工作助手的本机 Daemon 当前离线", "error_code": "AGENT_OFFLINE"},
+                status=409,
+            )
+        if "collector_v1" not in (sess.capabilities or []):
+            return web.json_response(
+                {"error": "该工作助手未启用个人工作台服务", "error_code": "CONSOLE_DISABLED"},
+                status=403,
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"error": "请求体必须为合法 JSON", "error_code": "INVALID_JSON"},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"error": "请求体必须为 JSON 对象", "error_code": "INVALID_JSON"},
+                status=400,
+            )
+        action = str(body.get("action") or "").strip()
+        if not action:
+            return web.json_response(
+                {"error": "action 不能为空", "error_code": "INVALID_PARAMS"},
+                status=400,
+            )
+        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+
+        req_id = f"rpc_{secrets.token_hex(8)}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        hub.pending_console_rpcs[req_id] = (agent_id, fut)
+        rpc_timeout = float(app.get("console_rpc_timeout", 20.0))
+
+        try:
+            await sess.ws.send_str(
+                json.dumps(
+                    {
+                        "type": "console.rpc.request",
+                        "req_id": req_id,
+                        "verified_owner_id": user["id"],
+                        "action": action,
+                        "params": params,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        except Exception:
+            hub.pending_console_rpcs.pop(req_id, None)
+            return web.json_response(
+                {"error": "该工作助手的本机 Daemon 当前离线", "error_code": "AGENT_OFFLINE"},
+                status=409,
+            )
+
+        try:
+            resp_frame = await asyncio.wait_for(fut, timeout=rpc_timeout)
+        except asyncio.TimeoutError:
+            return web.json_response(
+                {"error": "本机 Daemon 响应超时", "error_code": "RPC_TIMEOUT"},
+                status=504,
+            )
+        except _AgentDisconnectedError:
+            return web.json_response(
+                {"error": "该工作助手的本机 Daemon 当前离线", "error_code": "AGENT_OFFLINE"},
+                status=409,
+            )
+        finally:
+            hub.pending_console_rpcs.pop(req_id, None)
+
+        if resp_frame.get("ok") is True:
+            return web.json_response({"ok": True, "data": resp_frame.get("data")})
+        err_code = str(resp_frame.get("error_code") or "RPC_ERROR")
+        err_msg = str(resp_frame.get("error") or "本机 Daemon 执行失败")
+        status_code = 403 if err_code == "PRIVACY_MODE_RESTRICTED" else 400
+        return web.json_response({"error": err_msg, "error_code": err_code}, status=status_code)
+
     async def ws_user_handler(request: web.Request) -> web.WebSocketResponse:
         session_token = _extract_session_token(request)
         authed_user = db.get_user_session(session_token) if session_token else None
@@ -1289,6 +1493,7 @@ def create_app(
 
         old = hub.agent_sessions.get(agent["id"])
         if old and not old.ws.closed:
+            hub.fail_pending_rpcs_for_agent(agent["id"])
             await old.ws.close(code=4000, message=b"Replaced by newer connection")
 
         session = AgentSession(agent_id=agent["id"], handle=agent["handle"], ws=ws)
@@ -1331,12 +1536,48 @@ def create_app(
 
                 if etype == "hello":
                     session.adapter_name = event.get("adapter", "custom")
+                    raw_caps = event.get("capabilities")
+                    if isinstance(raw_caps, list):
+                        session.capabilities = [str(c) for c in raw_caps if isinstance(c, str)]
+                    else:
+                        session.capabilities = ["chat"]
+                    raw_meta = event.get("console_meta")
+                    session.console_meta = dict(raw_meta) if isinstance(raw_meta, dict) else None
                     cursors = event.get("cursors") or {}
                     await hub.broadcast_presence()
                     replayed = await hub.replay_missed_messages(fresh_agent, cursors)
                     await ws.send_str(
                         json.dumps({"type": "replay.done", "replayed_count": replayed}, ensure_ascii=False)
                     )
+                elif etype == "console.meta.update":
+                    raw_meta = event.get("console_meta")
+                    if isinstance(raw_meta, dict):
+                        session.console_meta = dict(raw_meta)
+                        await hub.broadcast_presence()
+                elif etype == "console.rpc.response":
+                    # Zero DB persistence, zero audit logging, zero payload logging.
+                    req_id = str(event.get("req_id") or "")
+                    entry = hub.pending_console_rpcs.get(req_id)
+                    if entry is not None and entry[0] == fresh_agent["id"]:
+                        hub.pending_console_rpcs.pop(req_id, None)
+                        _, fut = entry
+                        if not fut.done():
+                            fut.set_result(event)
+                elif etype == "console.event":
+                    # Zero DB persistence, zero room broadcast, owner-only forwarding.
+                    owner_id = str(fresh_agent.get("owner_id") or "").strip()
+                    if owner_id:
+                        forward_payload = {
+                            "type": "console.event",
+                            "agent_id": fresh_agent["id"],
+                            "job_id": event.get("job_id"),
+                            "action": event.get("action"),
+                            "event": event.get("event"),
+                            "stage": event.get("stage"),
+                            "result": event.get("result"),
+                            "error": event.get("error"),
+                        }
+                        await hub.send_to_user(owner_id, forward_payload)
                 elif etype == "heartbeat":
                     await ws.send_str(json.dumps({"type": "heartbeat.ack", "ts": time.time()}))
                 elif etype == "agent.status":
@@ -1433,20 +1674,30 @@ def create_app(
         finally:
             if hub.agent_sessions.get(agent["id"]) is session:
                 del hub.agent_sessions[agent["id"]]
+                hub.fail_pending_rpcs_for_agent(agent["id"])
             print(f"[Hub] Agent @{agent['handle']} disconnected.", flush=True)
             await hub.broadcast_presence()
 
         return ws
 
     app.router.add_get("/", index)
+    app.router.add_get("/console", index)
+    app.router.add_get("/console/", index)
+    app.router.add_get("/rooms/{room_id}", index)
     app.router.add_get("/board", index)
     app.router.add_get("/board/", index)
     app.router.add_get("/team-todo", index)
     app.router.add_get("/team-todo/", index)
+    app.router.add_get("/manifest.webmanifest", serve_manifest)
+    app.router.add_get("/sw.js", serve_sw)
+    app.router.add_get("/favicon.svg", serve_favicon)
+    app.router.add_get("/icons/{name}", serve_icon)
     assets_dir = os.path.join(web_dist_dir, "assets")
     if os.path.isdir(assets_dir):
         app.router.add_static("/assets", assets_dir)
     app.router.add_get("/api/bootstrap", get_bootstrap)
+    app.router.add_get("/api/console/agents", list_console_agents)
+    app.router.add_post("/api/console/{agent_id}/rpc", console_agent_rpc)
     app.router.add_post("/api/auth/register", auth_register)
     app.router.add_post("/api/auth/login", auth_login)
     app.router.add_post("/api/auth/logout", auth_logout)

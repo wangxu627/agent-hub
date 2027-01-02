@@ -16,6 +16,12 @@ DEFAULT_CLI_MODEL = "dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017"
 DEFAULT_CONFIG_PATH = DEFAULT_COLLECTOR_DIR / "collector.yaml"
 DEFAULT_PRIVACY_FILE = "~/.agenthub/privacy.yaml"
 DEFAULT_PUBLIC_SANDBOX_DIR = "~/.agenthub/public_sandbox"
+VALID_CONSOLE_PRIVACY_MODES = ("standard", "full_owner", "disabled")
+
+
+def normalize_console_privacy_mode(value: Any) -> str:
+    mode = str(value or "standard").strip().lower()
+    return mode if mode in VALID_CONSOLE_PRIVACY_MODES else "standard"
 
 
 @dataclass
@@ -55,10 +61,23 @@ class CollectorConfig:
     denied_path_patterns: List[str] = field(default_factory=lambda: list(DEFAULT_DENIED_PATH_PATTERNS))
     privacy_file: str = DEFAULT_PRIVACY_FILE
     public_sandbox_dir: str = DEFAULT_PUBLIC_SANDBOX_DIR
+    console_enabled: bool = True
+    console_privacy_mode: str = "standard"
+    auto_run: bool = False
+
+    def __post_init__(self) -> None:
+        self.console_enabled = bool(self.console_enabled)
+        self.console_privacy_mode = normalize_console_privacy_mode(self.console_privacy_mode)
+        self.auto_run = bool(self.auto_run)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "data_dir": self.data_dir,
+            "auto_run": bool(self.auto_run),
+            "console": {
+                "enabled": bool(self.console_enabled),
+                "privacy_mode": normalize_console_privacy_mode(self.console_privacy_mode),
+            },
             "summarizer": {
                 "cli_tool": self.cli_tool,
                 "model": self.model,
@@ -94,21 +113,109 @@ class CollectorConfig:
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "CollectorConfig":
-        summ = raw.get("summarizer") if isinstance(raw.get("summarizer"), dict) else {}
-        sched = raw.get("schedule") if isinstance(raw.get("schedule"), dict) else {}
-        srcs = raw.get("sources") if isinstance(raw.get("sources"), dict) else {}
-        pers = raw.get("persona") if isinstance(raw.get("persona"), dict) else {}
-        priv = raw.get("privacy") if isinstance(raw.get("privacy"), dict) else {}
+        col = raw.get("collector") if isinstance(raw.get("collector"), dict) else {}
+        summ = (
+            col.get("summarizer")
+            if isinstance(col.get("summarizer"), dict)
+            else (raw.get("summarizer") if isinstance(raw.get("summarizer"), dict) else {})
+        )
+        sched = (
+            col.get("schedule")
+            if isinstance(col.get("schedule"), dict)
+            else (raw.get("schedule") if isinstance(raw.get("schedule"), dict) else {})
+        )
+        srcs = (
+            col.get("sources")
+            if isinstance(col.get("sources"), dict)
+            else (raw.get("sources") if isinstance(raw.get("sources"), dict) else {})
+        )
+        pers = (
+            col.get("persona")
+            if isinstance(col.get("persona"), dict)
+            else (raw.get("persona") if isinstance(raw.get("persona"), dict) else {})
+        )
+        priv = (
+            col.get("privacy")
+            if isinstance(col.get("privacy"), dict)
+            else (raw.get("privacy") if isinstance(raw.get("privacy"), dict) else {})
+        )
+        console_raw = (
+            col.get("console")
+            if isinstance(col.get("console"), dict)
+            else (raw.get("console") if isinstance(raw.get("console"), dict) else {})
+        )
+
+        if "enabled" in console_raw:
+            console_enabled = bool(console_raw.get("enabled"))
+        elif "console_enabled" in col:
+            console_enabled = bool(col.get("console_enabled"))
+        elif "console_enabled" in raw:
+            console_enabled = bool(raw.get("console_enabled"))
+        else:
+            console_enabled = True
+
+        raw_privacy_mode = (
+            console_raw.get("privacy_mode")
+            if "privacy_mode" in console_raw
+            else (
+                col.get("console_privacy_mode")
+                if "console_privacy_mode" in col
+                else (
+                    col.get("privacy_mode")
+                    if "privacy_mode" in col
+                    else (
+                        raw.get("console_privacy_mode")
+                        if "console_privacy_mode" in raw
+                        else raw.get("privacy_mode", "standard")
+                    )
+                )
+            )
+        )
+        console_privacy_mode = normalize_console_privacy_mode(raw_privacy_mode)
+
+        if "auto_run" in col:
+            auto_run = bool(col.get("auto_run"))
+        elif "auto_run" in sched:
+            auto_run = bool(sched.get("auto_run"))
+        elif "auto_run" in raw:
+            auto_run = bool(raw.get("auto_run"))
+        else:
+            auto_run = False
+
+        data_dir_val = col.get("data_dir") or raw.get("data_dir") or DEFAULT_COLLECTOR_DIR
+        lookback_val = (
+            sched.get("lookback_days")
+            if "lookback_days" in sched
+            else (col.get("lookback_days") if "lookback_days" in col else raw.get("lookback_days", 2))
+        )
+        collect_interval_val = (
+            sched.get("collect_interval_minutes")
+            if "collect_interval_minutes" in sched
+            else (
+                col.get("collect_interval_minutes")
+                if "collect_interval_minutes" in col
+                else raw.get("collect_interval_minutes", 30)
+            )
+        )
+        summarize_interval_val = (
+            sched.get("summarize_interval_minutes")
+            if "summarize_interval_minutes" in sched
+            else (
+                col.get("summarize_interval_minutes")
+                if "summarize_interval_minutes" in col
+                else raw.get("summarize_interval_minutes", 120)
+            )
+        )
 
         return cls(
-            data_dir=str(raw.get("data_dir") or DEFAULT_COLLECTOR_DIR),
+            data_dir=str(data_dir_val),
             cli_tool=str(summ.get("cli_tool") or DEFAULT_CLI_TOOL),
             model=str(summ.get("model") if "model" in summ else DEFAULT_CLI_MODEL),
             cli_cmd=str(summ.get("cli_cmd") or ""),
             timeout=float(summ.get("timeout", 120.0)),
-            collect_interval_minutes=max(1, int(sched.get("collect_interval_minutes", 30))),
-            summarize_interval_minutes=max(5, int(sched.get("summarize_interval_minutes", 120))),
-            lookback_days=max(1, int(sched.get("lookback_days", 2))),
+            collect_interval_minutes=max(1, int(collect_interval_val)),
+            summarize_interval_minutes=max(5, int(summarize_interval_val)),
+            lookback_days=max(1, int(lookback_val)),
             enabled_agents=[str(x) for x in (srcs.get("enabled_agents") or cls().enabled_agents)],
             git_enabled=bool(srcs.get("git_enabled", True)),
             git_author=str(srcs.get("git_author") or ""),
@@ -127,14 +234,19 @@ class CollectorConfig:
             ],
             privacy_file=str(
                 priv.get("privacy_file")
+                or col.get("privacy_file")
                 or raw.get("privacy_file")
                 or DEFAULT_PRIVACY_FILE
             ),
             public_sandbox_dir=str(
                 priv.get("public_sandbox_dir")
+                or col.get("public_sandbox_dir")
                 or raw.get("public_sandbox_dir")
                 or DEFAULT_PUBLIC_SANDBOX_DIR
             ),
+            console_enabled=console_enabled,
+            console_privacy_mode=console_privacy_mode,
+            auto_run=auto_run,
         )
 
 

@@ -233,13 +233,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--model", default=None, help="覆盖模型（默认 dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017）")
     parser.add_argument("--curate-draft", action="store_true", help="基于当日汇报生成待本人确认的公开沙盒草稿（仅写入 drafts/）")
     parser.add_argument("--date", default=None, help="配合 --curate-draft 指定日期 YYYY-MM-DD（默认今天）")
-    parser.add_argument("--gui", action="store_true", help="启动桌面控制台界面")
     args = parser.parse_args(argv)
-
-    if args.gui:
-        from .gui import launch_gui
-
-        return launch_gui(config_path=args.config)
 
     if args.scan:
         snap = Scanner().discover()
@@ -333,7 +327,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         engine.run_daemon()
         return 0
 
-    # Default action if no flag provided: launch GUI if display is available, else show help
+    print(
+        "提示：旧版 Tkinter 桌面 GUI 已移除。\n"
+        "推荐仅运行单进程守护并通过网页 /console 管理个人工作台：\n"
+        "  uv run python -m daemon.agent_daemon --config agent.yaml\n"
+        "或直接调用命令行子命令：\n"
+        "  --scan / --init / --once / --collect-only / --ask / --note / --report / --curate-draft\n"
+    )
     parser.print_help()
     return 0
 
