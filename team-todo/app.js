@@ -57,6 +57,7 @@
     draftImages: [],
     draftAttachments: [],
     collapsedCards: loadCollapsedCards(),
+    mobileCol: 'center',
   };
 
   function loadCollapsedCards() {
@@ -279,6 +280,12 @@
     amoeActiveCount: document.getElementById('amoe-active-count'),
     amoeDoneCount: document.getElementById('amoe-done-count'),
     centerUnclaimedCount: document.getElementById('center-unclaimed-count'),
+
+    boardGrid: document.getElementById('board-grid'),
+    mobileTabs: document.querySelectorAll('.mobile-col-tab'),
+    mobileCountCenter: document.getElementById('mobile-count-center'),
+    mobileCountWx: document.getElementById('mobile-count-wx'),
+    mobileCountAmoe: document.getElementById('mobile-count-amoe'),
 
     modalBackdrop: document.getElementById('modal-backdrop'),
     modalBox: document.querySelector('#modal-backdrop .modal'),
@@ -1051,6 +1058,22 @@
   }
 
   // Render Functions
+  function applyMobileCol(col) {
+    const allowed = ['center', 'WX', 'Amoe'];
+    const next = allowed.includes(col) ? col : 'center';
+    state.mobileCol = next;
+    if (el.boardGrid) el.boardGrid.setAttribute('data-mobile-col', next);
+    el.mobileTabs.forEach((btn) => {
+      const isActive = btn.dataset.mobileCol === next;
+      btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+    });
+  }
+
+  function isMobileViewport() {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px)').matches;
+  }
+
   function renderStats() {
     const tasks = state.data.tasks;
     const unclaimed = tasks.filter((t) => t.status === 'unclaimed').length;
@@ -1074,6 +1097,10 @@
     el.amoeDoneCount.textContent = `${amoeDone} 完成`;
 
     el.centerUnclaimedCount.textContent = `${unclaimed} 待认领`;
+
+    if (el.mobileCountCenter) el.mobileCountCenter.textContent = unclaimed;
+    if (el.mobileCountWx) el.mobileCountWx.textContent = wxActive;
+    if (el.mobileCountAmoe) el.mobileCountAmoe.textContent = amoeActive;
   }
 
   function renderTicker() {
@@ -2590,6 +2617,9 @@ Single CLI:     ${escapeHtml(cliUrl)}</div>
           assignee,
         });
         showToast(`${assignee} 已认领「${task.title}」`, 'success');
+        if (isMobileViewport() && (assignee === 'WX' || assignee === 'Amoe')) {
+          applyMobileCol(assignee);
+        }
       } else if (action === 'complete') {
         openCompleteModal(task);
       } else if (action === 'edit') {
@@ -2706,6 +2736,14 @@ Single CLI:     ${escapeHtml(cliUrl)}</div>
 
   // Event Listeners
   function bindEvents() {
+    // Mobile-only column switcher
+    applyMobileCol(state.mobileCol);
+    el.mobileTabs.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        applyMobileCol(btn.dataset.mobileCol);
+      });
+    });
+
     // Operator switch
     el.opBtns.forEach((btn) => {
       const op = btn.dataset.operator;

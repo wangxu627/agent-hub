@@ -1,8 +1,8 @@
 # AgentHub 本地多源工作记忆收集器（Work Collector）设计与使用说明
 
-> 文档版本：v1.0  
+> 文档版本：v1.1  
 > 模块路径：[daemon/collector/](../daemon/collector/__init__.py)  
-> 适用范围：独立个人本地工作记忆收集、日/周报汇总与问答；以及融合接入 [AgentHub 团队数字替身](TEAM_DIGITAL_TWIN_ARCHITECTURE.md)。
+> 适用范围：单进程融合于 `agent_daemon` 的网页端个人工作台（`/console`）、纯 CLI 工作流与公开沙盒；以及融合接入 [AgentHub 团队数字替身](TEAM_DIGITAL_TWIN_ARCHITECTURE.md)。
 
 ---
 
@@ -18,7 +18,7 @@
 1. **零侵入、空闲零 Token**：采集阶段直接只读（SQLite `?mode=ro` / JSONL 增量字节偏移 / `git log`）读取各工具原生会话存储，**不唤醒第三方 CLI、不写外部文件、不阻塞正在对话的会话进程**，本地采集 `0 Token`。
 2. **集中摘要与增量水位**：仅在需要蒸馏摘要（L1 日/周报、L2 项目状态卡）或自然语言问答时，调用一个统一的轻量 CLI（默认 `omp` + `dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017`）完成推理，若 CLI 离线则自动回退到确定性本地模板汇总。
 3. **公私严格隔离**：将个人私事（个人理财/持仓、绩效/薪资、敏感凭据路径）自动归类到 `private`，而正式研发、产品、文档等工作进入 `public`；对同事视角问答硬隔离仅读取 `public` 层。
-4. **本地独立可用 + 无缝喂给 AgentHub 替身**：既可以作为个人本地工作台（CLI / 轻量桌面 GUI）单独使用，也可以让 `agent_daemon.py` 直接挂载 `~/.agenthub/collector/memory.db`，根据群聊提问者身份（本人 vs 同事）按需注入记忆回答。
+4. **单进程融合 + 无缝喂给 AgentHub 替身**：PC 端只需运行唯一常驻进程 `agent_daemon.py`，即可同时提供群聊工作助手与网页端「个人工作台」（`/console`），彻底移除旧版 Tkinter 桌面 GUI（`gui.py` / `--gui` / `scripts/start_collector.*`），消除 `_tkinter` 依赖与双进程写锁/重复汇总冲突；保留纯 CLI 子命令供终端脚本调用。`agent_daemon.py` 挂载 `~/.agenthub/collector/memory.db`，根据群聊提问者身份（本人 vs 同事）按需注入记忆回答。
 
 ---
 
@@ -47,7 +47,7 @@ flowchart LR
 
     subgraph Engine["蒸馏与消费引擎"]
         SUM["CollectorSummarizer\n(默认 omp + DeepSeek V4.1 Flash / 离线降级)"]
-        UI["本地 CLI & 桌面控制台 (gui.py)\n扫描 / 一键连接 / 日周报 / 双视角问答"]
+        UI["网页端个人工作台 (/console)\n单进程 agent_daemon 内嵌 CollectorService\n扫描 / 配置 / 汇报 / 沙盒发布 / 双视角问答"]
         HUB["AgentHub 数字替身 (agent_daemon.py)\nowner 全量视角 vs colleague 只读 public 视角"]
     end
 
@@ -79,10 +79,9 @@ flowchart LR
 | [daemon/collector/cli_runner.py](../daemon/collector/cli_runner.py) | 统一无头、只读 CLI 执行器，支持 `omp`/`claude`/`codex`/`agy`/`mcode`/`codebuddy`/`zcode`/`copilot`/`opencode`/`gemini` |
 | [daemon/collector/summarizer.py](../daemon/collector/summarizer.py) | 周期汇总 L1 日/周报与 L2 项目卡、组装三层记忆上下文、执行带权限隔离的问答与离线降级生成 |
 | [daemon/collector/daemon_loop.py](../daemon/collector/daemon_loop.py) | `CollectorEngine` 采集-汇总编排、CLI 子命令解析与后台定时守护循环（`--daemon`） |
-| [daemon/collector/gui.py](../daemon/collector/gui.py) | 基于 Tkinter 的轻量桌面控制台（暗色主题）：扫描与一键连接、汇报与项目卡、随手记与本地双视角问答 |
+| [daemon/collector_service.py](../daemon/collector_service.py) | 内嵌于 `agent_daemon` 的懒加载服务层：`.scheduler.lock` 单实例锁、`standard` 隐私守卫、`console.rpc.*` 同步调用与 `console.event` 异步进度推送、公开沙盒审阅发布 |
 | [daemon/work_ledger.py](../daemon/work_ledger.py) | 在原工作账本基础上整合 `collector_dir`，向 `agent_daemon` 提供按 `scope` 过滤的三层工作记忆上下文 |
-| [daemon/agent_daemon.py](../daemon/agent_daemon.py) | 支持 `--cli-model` 与 `collector` 配置节，在 `CLIAdapter` 收到消息时按 `is_owner` 注入对应视角记忆 |
-| [scripts/start_collector.cmd](../scripts/start_collector.cmd) / [.ps1](../scripts/start_collector.ps1) | Windows 一键启动桌面控制台脚本 |
+| [daemon/agent_daemon.py](../daemon/agent_daemon.py) | PC 端唯一常驻进程：同时承载群聊工作助手与个人工作台；支持 `--cli-model`、`collector` / `console` 配置节与 `--no-collector`，在 `CLIAdapter` 收到消息时按 `is_owner` 注入对应视角记忆 |
 | [tests/test_collector.py](../tests/test_collector.py) | 隔离单元测试：覆盖扫描器、隐私护栏、全部 10 个 Agent 适配器增量水位、Git/MCP/随手记、摘要与 AgentHub 联动 |
 
 ---
@@ -176,7 +175,7 @@ flowchart LR
 
 在团队场景中，本工具通过 [work_ledger.py](../daemon/work_ledger.py) 与 [agent_daemon.py](../daemon/agent_daemon.py) 和 AgentHub 服务端打通：
 
-- **统一配置**：在 [agent.example.yaml](../agent.example.yaml) 中新增 `cli_model` 与 `collector` 配置节：
+- **统一配置**：在 [agent.example.yaml](../agent.example.yaml) 中新增 `cli_model` 与 `collector` / `console` 配置节：
   ```yaml
   cli_tool: "omp"
   cli_model: "dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017"
@@ -184,7 +183,10 @@ flowchart LR
     enabled: true
     data_dir: "~/.agenthub/collector"
     lookback_days: 3
-    auto_run: false   # false=读取独立收集器/桌面端写入的 memory.db；true=由 agent_daemon 后台周期采集
+    auto_run: false        # false=读取已有 memory.db；true=由 agent_daemon 后台周期采集
+    console:
+      enabled: true
+      privacy_mode: "standard"   # standard (默认) | full_owner | disabled
   ```
 - **动态双视角记忆注入**：
   - 当群里 **主人本人（`caller.is_owner == True`）** `@Bot` 时，`CLIAdapter` 调用 `load_recent_ledger_context(..., scope="owner", query=prompt, collector_dir=...)`，注入 `L2 项目卡 + L1 日报(含个人备忘) + L0 命中检索`。
@@ -201,25 +203,35 @@ flowchart LR
 uv sync
 ```
 
-### 8.2 方式一：桌面控制台（推荐个人使用）
+### 8.2 方式一：单进程融合 `agent_daemon` + Web 个人工作台（`/console`）
 
-Windows 可直接双击 [scripts/start_collector.cmd](../scripts/start_collector.cmd)（或运行 [scripts/start_collector.ps1](../scripts/start_collector.ps1)）；跨平台命令行启动：
+PC 端日常只需运行**唯一常驻进程**，即可同时获得群聊工作助手与网页端「个人工作台」，无需再打开任何本地 Python 桌面窗口：
+
 ```bash
-uv run python -m daemon.collector --gui
+uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --token <TOKEN> --adapter cli --cli-tool omp
 ```
 
-桌面端包含 3 个标签页：
-1. **「1. 扫描与一键连接」**
-   - 自动扫描本机已安装的 AI 工具、MCP Server 与活跃 Git 工作区。
-   - **采集连接列**：可双击行或点击「切换勾选采集」启用/停用某个支持采集的 Agent（当前已支持勾选 `workbuddy`、`codebuddy`、`mcode`、`agy`、`omp`、`claude`、`codex`、`zcode`、`copilot`、`opencode`）。
-   - **汇总/问答引擎**：下拉选择本地 CLI（默认 `omp`，模型默认 `dbx-ai-gateway-chat/system.ai.deepseek-v4-1-flash-1017`），支持切换模型或勾选启用已发现的外部 MCP（如 `catalog-mcp`）。
-   - **一键连接并保存**：保存配置到 `~/.agenthub/collector/collector.yaml`。
-   - **立即采集并汇报 / 启动定时守护**：执行单次采集+蒸馏，或按设定分钟间隔后台定时守护采集。
-2. **「2. 汇报与项目卡」**
-   - **随手记栏**：输入内容、项目名、选择 `public` 或 `private`，点击「记入账本」实时补录。
-   - 切换查看 **今日对外汇报 (Public)**、**个人备忘附录 (Private)**、**本周工作汇总**、**L2 项目状态卡**，支持一键复制 Markdown 用于周报/站会同步。
-3. **「3. 本地问答测试」**
-   - 输入自然语言问题，自由切换 **「本人视角 (全部)」** 与 **「同事视角 (仅 Public)」** 验证隐私隔离和回答效果。
+默认会自动挂载懒加载的 `CollectorService`（不传任何新参数即可在网页管理本机采集器）；若只需纯无状态群聊机器人，可附加 `--no-collector` 显式关闭。旧版 Tkinter 桌面 GUI（`daemon/collector/gui.py`、`--gui`）与 `scripts/start_collector.*` 已移除，原桌面端功能全部迁移至浏览器端 `/console`「个人工作台」（支持手机端底部 Tab 3 访问）。
+
+登录后进入 `/console`，包含 4 个标签页：
+1. **「公开沙盒发布」**
+   - 列表区分组展示 `drafts/` 待确认草稿、`published/` 已公开文档（带 SHA256 校验）与 `policy.md` 策展规则，支持新建公开文档、编辑 / 预览 / 脱敏对比与「脱敏预检」硬规则告警。
+   - 点击「确认发布到公开沙盒」签名写入 `published/`；已公开文档支持「紧急撤下」。
+2. **「工作汇报与随手记」**
+   - 顶部随手记速记条（输入内容 / 项目名 / 公开或私密），一键记入本机记忆库。
+   - 切换查看 **对外日报 (Public)**、**本周汇总**、**L2 项目状态卡**、**个人备忘附录 (Private)**，支持复制 Markdown 与「生成公开沙盒待审草稿」。
+3. **「采集源与引擎」**
+   - 自动扫描本机已安装 AI 工具、MCP 与活跃 Git 工作区（`$HOME` 前缀在远端展示时自动折叠为 `~`）；可勾选启用/停用 10 个核心可采集 Agent（`workbuddy`、`codebuddy`、`mcode`、`agy`、`omp`、`claude`、`codex`、`zcode`、`copilot`、`opencode`）。
+   - 汇总 CLI / 模型 / 采集与汇总间隔 / 回溯天数 / 外部 MCP 配置保存后热生效，并支持开关后台定时采集。
+4. **「双视角问答沙盘」**
+   - 输入自然语言问题，切换「同事视角 (`colleague` · 仅读公开沙盒)」与「本人视角 (`owner`)」验证隐私隔离和回答效果。
+
+#### 隐私模式指南（`standard` 默认 / `full_owner` / `disabled`）
+
+- **`standard`（默认，保守隐私隔离）**：允许经远端 HTTPS/WSS Hub 执行扫描、配置热更新、触发立即采集、随手记、查看对外日报 / 周报 / 脱敏项目卡、草稿审阅与发布、编辑 `policy.md` 以及「同事视角 (`colleague`)」问答。读取 `daily_private` 个人备忘附录与执行 `owner` 全量私域问答时，仅当 ① 当前连接 Hub 为本机回环地址（`127.0.0.1` / `localhost` / `::1`）或 ② 本机显式配置 `full_owner` 才放行，否则本机 Daemon 返回 `PRIVACY_MODE_RESTRICTED` 与开启指引。
+- **`full_owner`（显式放开）**：仅允许用户在本机编辑 `~/.agenthub/collector/collector.yaml` 或 `agent.yaml` 的 `console.privacy_mode: "full_owner"` 开启；远端 Web RPC **无法**把 `standard` 提权为 `full_owner`。
+- **`disabled`**：完全关闭 Web 控制台能力（Hub 返回 `CONSOLE_DISABLED`），仅保留群聊数字替身与纯 CLI 使用。
+- 所有控制台 RPC 经 Hub 内存隧道转发，Hub 不落库、不打印正文、不广播；`console_meta` 与 `capabilities` 仅对主人本人可见。
 
 ### 8.3 方式二：命令行 CLI 工作流
 
@@ -266,7 +278,7 @@ uv run python -m pytest -v
 1. **为什么扫描列表里少数已安装工具（如 `Cline`、`Continue`、`t3code`、`Gemini CLI`）在「采集连接」列显示 `—`？**  
    说明扫描器已识别到该工具安装（可用于资产盘点或发现 MCP），但尚未编写对应的历史会话格式适配器，当前可勾选采集的 10 个核心工具覆盖了本机常用编码 Agent 与桌面 Agent。若需要新增适配器，只需继承 `BaseCollector` 并注册到 `AGENT_COLLECTOR_CLASSES` 即可。
 2. **新增适配器或更新配置后，旧的 `collector.yaml` 会不会漏掉新支持的 Agent？**  
-   若之前已生成过 `~/.agenthub/collector/collector.yaml`，文件内的 `enabled_agents` 会保留当时的勾选列表。重新打开 GUI 在表格确认勾选并点一次「一键连接并保存」，或重新运行 `--init`，即可将新增工具（如 `copilot`、`opencode`）写入配置文件。
+   若之前已生成过 `~/.agenthub/collector/collector.yaml`，文件内的 `enabled_agents` 会保留当时的勾选列表。在网页端 `/console` 的「采集源与引擎」页签确认勾选并点一次「保存配置并热生效」，或重新运行 `--init`，即可将新增工具（如 `copilot`、`opencode`）写入配置文件。
 3. **本机 `opencode.db` 或历史日志超过 1 GB 时，采集会卡顿吗？**  
    不会。OpenCode 与 Copilot 适配器均走只读索引范围查询：OpenCode 先筛选未归档且近期更新的 `session`，再按联合索引按会话拉取增量 `message`/`part`；JSONL 类适配器记录文件字节偏移水位，每次仅读取新增末尾行。
 4. **如果当前网络无法访问大模型或汇总 CLI 报错，还能看到采集记录与汇报吗？**  

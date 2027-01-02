@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>WX & Amoe 双人协作 Todo 看板</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -72,8 +72,24 @@
       <button type="button" id="btn-ticker-more" class="ticker-more">查看全部记录 →</button>
     </div>
 
+    <!-- Mobile-only sticky column switcher (<768px) -->
+    <nav class="mobile-col-tabs" id="mobile-col-tabs" role="tablist" aria-label="切换看板列">
+      <button type="button" class="mobile-col-tab is-active" data-mobile-col="center" role="tab" aria-selected="true">
+        <span class="mobile-tab-label">总项目池</span>
+        <span class="mobile-tab-count" id="mobile-count-center">0</span>
+      </button>
+      <button type="button" class="mobile-col-tab" data-mobile-col="WX" role="tab" aria-selected="false">
+        <span class="mobile-tab-label">WX 待办</span>
+        <span class="mobile-tab-count" id="mobile-count-wx">0</span>
+      </button>
+      <button type="button" class="mobile-col-tab" data-mobile-col="Amoe" role="tab" aria-selected="false">
+        <span class="mobile-tab-label">Amoe 待办</span>
+        <span class="mobile-tab-count" id="mobile-count-amoe">0</span>
+      </button>
+    </nav>
+
     <!-- 3-Column Board -->
-    <main class="board-grid">
+    <main class="board-grid" id="board-grid" data-mobile-col="center">
       <!-- Left Column: WX -->
       <section class="board-col col-wx" aria-label="WX 的 Todo List">
         <div class="col-header">
