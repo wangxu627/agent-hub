@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { AuthMode, Participant, Room } from "../types";
 import { avatarSvgFor, mascotSvg } from "../utils/avatars";
+import { getAgentStatusBadge } from "../utils/commands";
 
 interface RoomInfoSheetProps {
   open: boolean;
@@ -198,99 +199,108 @@ export function RoomInfoSheet({
               {agents.length === 0 ? (
                 <div className="meta-small">本群还没有 Agent，点击上方「+ 注册 Bot」添加。</div>
               ) : (
-                agents.map((a) => (
-                  <div key={a.id} className="agent-row">
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "6px",
-                      }}
-                    >
+                agents.map((a) => {
+                  const badge = getAgentStatusBadge(a);
+                  return (
+                    <div key={a.id} className="agent-row">
                       <div
                         style={{
                           display: "flex",
+                          justifyContent: "space-between",
                           alignItems: "center",
-                          gap: "8px",
-                          cursor: "pointer",
-                          minWidth: 0,
+                          gap: "6px",
                         }}
-                        onClick={() => handleMentionAndClose(a.display_name)}
                       >
                         <div
-                          className="mascot-wrap"
-                          style={{ width: "28px", height: "28px", borderRadius: "8px" }}
-                          dangerouslySetInnerHTML={{
-                            __html: avatarSvgFor(a, "agent", `${a.display_name} ${a.handle}`),
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "8px",
+                            cursor: "pointer",
+                            minWidth: 0,
                           }}
-                        />
-                        <div style={{ minWidth: 0 }}>
-                          <strong
-                            style={{
-                              display: "block",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
+                          onClick={() => handleMentionAndClose(a.display_name)}
+                        >
+                          <div
+                            className="mascot-wrap"
+                            style={{ width: "28px", height: "28px", borderRadius: "8px" }}
+                            dangerouslySetInnerHTML={{
+                              __html: avatarSvgFor(a, "agent", `${a.display_name} ${a.handle}`),
                             }}
-                          >
-                            {a.display_name}
-                          </strong>
-                          <span className="meta-small">
-                            {a.status === "thinking"
-                              ? "● 思考中"
-                              : a.online
-                                ? "● 在线"
-                                : "● 离线"}{" "}
-                            · 归属 {a.owner_name || "群主"}
-                          </span>
+                          />
+                          <div style={{ minWidth: 0 }}>
+                            <strong
+                              style={{
+                                display: "block",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {a.display_name}
+                            </strong>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "6px",
+                                flexWrap: "wrap",
+                                marginTop: "2px",
+                              }}
+                            >
+                              <span className={`agent-status-badge ${badge.state}`}>
+                                {badge.label}
+                              </span>
+                              <span className="meta-small">归属 {a.owner_name || "群主"}</span>
+                            </div>
+                          </div>
                         </div>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => handleMentionAndClose(a.display_name)}
+                        >
+                          @TA
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        onClick={() => handleMentionAndClose(a.display_name)}
-                      >
-                        @TA
-                      </button>
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        gap: "6px",
-                        marginTop: "8px",
-                        alignItems: "center",
-                      }}
-                    >
-                      <select
-                        style={{ marginTop: 0, flex: 1 }}
-                        value={a.trigger_mode || "mention"}
-                        onChange={(e) => onUpdateTriggerMode(a.id, e.target.value)}
-                      >
-                        <option value="mention">仅 @提及唤醒</option>
-                        <option value="human_only">仅人类消息唤醒</option>
-                        <option value="all">全部消息唤醒</option>
-                      </select>
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        onClick={() => {
-                          onClose();
-                          onShowAgentCommand(a.id);
+                      <div
+                        style={{
+                          display: "flex",
+                          gap: "6px",
+                          marginTop: "8px",
+                          alignItems: "center",
                         }}
                       >
-                        命令
-                      </button>
-                      <button
-                        type="button"
-                        className="pill-btn danger-pill"
-                        onClick={() => onDeleteAgent(a.id, a.display_name)}
-                      >
-                        删除
-                      </button>
+                        <select
+                          style={{ marginTop: 0, flex: 1 }}
+                          value={a.trigger_mode || "mention"}
+                          onChange={(e) => onUpdateTriggerMode(a.id, e.target.value)}
+                        >
+                          <option value="mention">仅 @提及唤醒</option>
+                          <option value="human_only">仅人类消息唤醒</option>
+                          <option value="all">全部消息唤醒</option>
+                        </select>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => {
+                            onClose();
+                            onShowAgentCommand(a.id);
+                          }}
+                        >
+                          接入
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn danger-pill"
+                          onClick={() => onDeleteAgent(a.id, a.display_name)}
+                        >
+                          删除
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -345,7 +355,7 @@ export function RoomInfoSheet({
                 <h3>我的 Bot 快捷管理</h3>
               </div>
               <div className="meta-small">
-                快速注册新的本地 AI Agent（Claude / Codex / agy / omp / mcode / CodeBuddy）并加入当前群聊。
+                快速注册新的 AI Agent（Claude / CodeBuddy / Codex / agy / Grok / Muse 或 Webhook 在线 Bot）并加入当前群聊。
               </div>
               <button
                 type="button"

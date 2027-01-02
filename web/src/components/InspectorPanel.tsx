@@ -1,5 +1,6 @@
 import type { AuditLogItem, AuthMode, Participant, Room, TaskItem } from "../types";
 import { avatarSvgFor, mascotSvg } from "../utils/avatars";
+import { getAgentStatusBadge } from "../utils/commands";
 
 interface InspectorPanelProps {
   tab: "members" | "review";
@@ -203,7 +204,7 @@ export function InspectorPanel({
               </button>
             </div>
             <div className="meta-small" style={{ marginBottom: "6px" }}>
-              支持 Claude / Codex / agy / omp / mcode / CodeBuddy，空闲{" "}
+              支持 Claude / CodeBuddy / Codex / agy / Grok / Muse 及 Webhook 接入，空闲{" "}
               <span className="marker">零 Token</span>。
             </div>
             <div id="inspectorAgents">
@@ -212,102 +213,96 @@ export function InspectorPanel({
                   本群还没有 Agent，点右上角「+ 注册 Bot」添加一个。
                 </div>
               ) : (
-                agents.map((a) => (
-                  <div key={a.id} className="agent-row">
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "6px",
-                      }}
-                    >
+                agents.map((a) => {
+                  const badge = getAgentStatusBadge(a);
+                  return (
+                    <div key={a.id} className="agent-row">
                       <div
                         style={{
                           display: "flex",
+                          justifyContent: "space-between",
                           alignItems: "center",
-                          gap: "7px",
-                          cursor: "pointer",
-                          minWidth: 0,
+                          gap: "6px",
                         }}
-                        title={`点击 @${a.display_name}`}
-                        onClick={() => onInsertMention(a.display_name)}
                       >
                         <div
-                          className="mascot-wrap"
-                          style={{ width: "26px", height: "26px", borderRadius: "8px" }}
-                          dangerouslySetInnerHTML={{
-                            __html: avatarSvgFor(a, "agent", `${a.display_name} ${a.handle}`),
-                          }}
-                        />
-                        <strong
                           style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "7px",
+                            cursor: "pointer",
+                            minWidth: 0,
+                          }}
+                          title={`点击 @${a.display_name}`}
+                          onClick={() => onInsertMention(a.display_name)}
+                        >
+                          <div
+                            className="mascot-wrap"
+                            style={{ width: "26px", height: "26px", borderRadius: "8px" }}
+                            dangerouslySetInnerHTML={{
+                              __html: avatarSvgFor(a, "agent", `${a.display_name} ${a.handle}`),
+                            }}
+                          />
+                          <strong
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {a.display_name}
+                          </strong>
+                        </div>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "4px",
+                            flexShrink: 0,
                           }}
                         >
-                          {a.display_name}
-                        </strong>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ padding: "2px 7px", fontSize: "11px" }}
+                            onClick={() => onShowAgentCommand(a.id)}
+                          >
+                            接入
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn danger-pill"
+                            style={{ padding: "2px 7px", fontSize: "11px" }}
+                            onClick={() => onDeleteAgent(a.id, a.display_name)}
+                          >
+                            删除
+                          </button>
+                        </div>
                       </div>
                       <div
+                        className="meta-small"
                         style={{
+                          marginTop: "5px",
                           display: "flex",
+                          gap: "6px",
                           alignItems: "center",
-                          gap: "4px",
-                          flexShrink: 0,
+                          flexWrap: "wrap",
                         }}
                       >
-                        <span
-                          style={{
-                            color: a.online ? "var(--green)" : "var(--muted)",
-                            fontSize: "11px",
-                            fontWeight: 600,
-                            marginRight: "2px",
-                          }}
-                        >
-                          ● {a.status === "thinking" ? "思考中" : a.online ? "在线" : "离线"}
-                        </span>
-                        <button
-                          type="button"
-                          className="pill-btn"
-                          style={{ padding: "2px 7px", fontSize: "11px" }}
-                          onClick={() => onShowAgentCommand(a.id)}
-                        >
-                          命令
-                        </button>
-                        <button
-                          type="button"
-                          className="pill-btn danger-pill"
-                          style={{ padding: "2px 7px", fontSize: "11px" }}
-                          onClick={() => onDeleteAgent(a.id, a.display_name)}
-                        >
-                          删除
-                        </button>
+                        <span className={`agent-status-badge ${badge.state}`}>{badge.label}</span>
+                        <span className="owner-tag">归属: {a.owner_name || "群主"}</span>
                       </div>
+                      <select
+                        value={a.trigger_mode || "mention"}
+                        onChange={(e) => onUpdateTriggerMode(a.id, e.target.value)}
+                      >
+                        <option value="mention">唤醒策略：仅 @提及</option>
+                        <option value="human_only">唤醒策略：仅人类消息</option>
+                        <option value="all">唤醒策略：全部消息</option>
+                      </select>
                     </div>
-                    <div
-                      className="meta-small"
-                      style={{
-                        marginTop: "4px",
-                        display: "flex",
-                        gap: "6px",
-                        alignItems: "center",
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span className="owner-tag">归属: {a.owner_name || "群主"}</span>
-                    </div>
-                    <select
-                      value={a.trigger_mode || "mention"}
-                      onChange={(e) => onUpdateTriggerMode(a.id, e.target.value)}
-                    >
-                      <option value="mention">唤醒策略：仅 @提及</option>
-                      <option value="human_only">唤醒策略：仅人类消息</option>
-                      <option value="all">唤醒策略：全部消息</option>
-                    </select>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

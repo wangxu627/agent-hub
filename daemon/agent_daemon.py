@@ -1,8 +1,8 @@
 """AgentHub Persistent Daemon (Cross-Platform macOS/Linux/Windows Zero-Polling Reverse WebSocket Bridge).
 
 Supports:
-  - Built-in CLI tool presets: claude, codex, agy, omp, mcode, codebuddy, gemini, mimocode, zcode
-  - Arbitrary --cli-cmd templates (supports both {prompt} argument and stdin piping)
+  - Built-in CLI tool presets: claude, codex, agy, omp, mcode, codebuddy, gemini, mimocode, zcode, grok, muse
+  - Arbitrary --cli-cmd templates (supports {prompt} argument, {prompt_file} temp file, and stdin piping)
   - Per-room persistent CLI session (--resume / thread_id) with delta context & automatic fallback
   - Per-room burst-message debounce & coalescing (--debounce) + strict per-room sequential lock
   - Windows .cmd / .bat / .ps1 npm-shim CLI resolution via shutil.which + cmd.exe
@@ -24,6 +24,7 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,7 @@ from .work_ledger import collect_work_ledger, load_recent_ledger_context, load_y
 from .worktree_manager import WorktreeManager, is_preprocessing_task, is_write_request, worktree_prep_allowed
 # Ready-to-use presets for popular coding / agent CLIs.
 # All presets include headless auto-approve / bypass-permissions flags so agents execute autonomously without blocking for human confirmation.
-# Omitting "{prompt}" pipes the formatted prompt via stdin; including "{prompt}" passes it as a CLI argument.
+# 省略 "{prompt}" 与 "{prompt_file}" 时经 stdin 传入；"{prompt_file}" 把完整 Prompt 写入临时文件，避开 Windows 8191 字符限制。
 CLI_TOOL_PRESETS: Dict[str, str] = {
     "claude": "claude -p --dangerously-skip-permissions",
     "codex": "codex exec --dangerously-bypass-approvals-and-sandbox -",
@@ -55,6 +56,8 @@ CLI_TOOL_PRESETS: Dict[str, str] = {
     "gemini": "gemini -p --yolo",
     "mimocode": "mimocode -p",
     "zcode": "zcode -p",
+    "grok": 'grok --always-approve --prompt-file "{prompt_file}"',
+    "muse": 'muse exec --yolo --prompt-file "{prompt_file}"',
 }
 
 # Colleague / public-channel presets. Tools absent from this map are refused.
@@ -66,6 +69,8 @@ CLI_READONLY_PRESETS: Dict[str, str] = {
     "omp": "omp -p --no-session --no-tools --no-extensions --no-skills --no-rules --no-context-files",
     "codex": "codex exec --sandbox read-only --ephemeral -c mcp_servers={} -",
     "codebuddy": 'codebuddy -p --allowedTools ""',
+    "grok": 'grok --output-format plain --disable-web-search --sandbox enabled --disallowed-tools Bash,Edit,Write,MultiEdit,NotebookEdit --prompt-file "{prompt_file}"',
+    "muse": 'muse exec --disable-write --disable-shell --disable-web-tools --no-foreign-personal-context --disable-request-user-input --approval-mode never --prompt-file "{prompt_file}"',
 }
 
 DEFAULT_DENIED_PATH_PATTERNS: List[str] = [
@@ -603,6 +608,72 @@ class CLIAdapter(BaseAdapter):
     def _split_cmd(cmd_template: str) -> List[str]:
         parts = shlex.split(cmd_template, posix=(os.name != "nt"))
         return [p.strip("\"'") if (len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"')) else p for p in parts]
+
+    @staticmethod
+    def _template_uses_prompt_file(cmd_template: str) -> bool:
+        """命令模板是否包含 {prompt_file}。含该占位符时不得再把 Prompt 塞进 argv 或 stdin。"""
+        return "{prompt_file}" in (cmd_template or "")
+
+    @staticmethod
+    def _fill_prompt_placeholders(part: str, prompt_text: str, prompt_file: Optional[str]) -> str:
+        """替换单个参数里的 {prompt_file} 与 {prompt}。
+
+        prompt_file 为空时保留文件占位符，避免误把路径写成空字符串。
+        返回替换后的参数；不抛异常。
+        """
+        filled = part
+        if prompt_file:
+            filled = filled.replace("{prompt_file}", prompt_file)
+        if "{prompt}" in filled:
+            filled = filled.replace("{prompt}", prompt_text)
+        return filled
+
+    def _write_prompt_file(self, prompt_text: str, runner: Optional[SandboxRunner]) -> str:
+        """把完整 UTF-8 Prompt 写入安全临时文件并返回路径。
+
+        同事沙盒写入 runner.scratch_dir，保证隔离进程可读；主人模式使用
+        NamedTemporaryFile(delete=False)。调用方必须在 finally 中删除该文件。
+        写入失败时删除半成品并重新抛出异常。
+        """
+        if runner is not None:
+            runner.prepare_isolated_dirs()
+            scratch = runner.scratch_dir
+            if scratch is None:
+                raise ExecutionFailure("cli_config", "colleague scratch dir missing")
+            fd, path = tempfile.mkstemp(prefix="agenthub_prompt_", suffix=".txt", dir=str(scratch))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(prompt_text)
+            except Exception:
+                self._delete_prompt_file(path)
+                raise
+            return path
+
+        # 主人模式：系统临时目录，不随进程退出自动删除，由 finally 负责清理。
+        handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".txt", delete=False)
+        path = handle.name
+        try:
+            handle.write(prompt_text)
+        except Exception:
+            handle.close()
+            self._delete_prompt_file(path)
+            raise
+        handle.close()
+        return path
+
+    @staticmethod
+    def _delete_prompt_file(path: Optional[str]) -> None:
+        """删除 Prompt 临时文件。文件已消失时忽略；Windows 句柄未释放时再试一次。"""
+        if not path:
+            return
+        for _ in range(2):
+            try:
+                os.remove(path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                continue
 
     @staticmethod
     def _inject_model_args(parts: List[str], tool_key: str, cli_model: Optional[str]) -> List[str]:
@@ -1281,47 +1352,59 @@ class CLIAdapter(BaseAdapter):
                     argv_wrapper=argv_wrapper,
                 )
         else:
-            use_stdin = "{prompt}" not in active_cmd_template
-            if use_stdin:
-                extra_args = parts[1:]
-                stdin_bytes: Optional[bytes] = full_prompt.encode("utf-8")
-            else:
-                extra_args = [part.replace("{prompt}", full_prompt) for part in parts[1:]]
-                stdin_bytes = None
-
-            print(
-                f"[Daemon] Running CLI ({self.name}, tier={effective_mode}): {resolved_exe} ... (mode={'stdin' if use_stdin else 'arg'})",
-                flush=True,
-            )
+            # {prompt_file} 把多行 Prompt 落到临时文件再传路径，finally 中无论成败都删除。
+            prompt_file_path: Optional[str] = None
             try:
-                rc, out_text, err_text = await self._exec_subprocess(
-                    resolved_exe,
-                    extra_args,
-                    stdin_bytes,
-                    env,
-                    cwd_override=cwd_override,
-                    progress_cb=progress_cb,
-                    forward_stderr=forward_stderr,
-                    argv_wrapper=argv_wrapper,
-                )
-            except ExecutionFailure:
-                raise
-            except Exception as exc:
-                print(f"[Daemon] CLI start failed: {exc}", file=sys.stderr, flush=True)
-                raise ExecutionFailure("cli_start", "cli start failed") from exc
+                uses_prompt_file = self._template_uses_prompt_file(active_cmd_template)
+                if uses_prompt_file:
+                    prompt_file_path = self._write_prompt_file(full_prompt, runner)
+                use_stdin = (not uses_prompt_file) and ("{prompt}" not in active_cmd_template)
+                extra_args = [
+                    self._fill_prompt_placeholders(part, full_prompt, prompt_file_path) for part in parts[1:]
+                ]
+                stdin_bytes: Optional[bytes] = full_prompt.encode("utf-8") if use_stdin else None
+                if uses_prompt_file:
+                    mode_label = "file"
+                elif use_stdin:
+                    mode_label = "stdin"
+                else:
+                    mode_label = "arg"
 
-            if rc == -1 and err_text.startswith("TIMEOUT:"):
-                print(f"[Daemon] CLI timeout after {self.timeout:.0f}s", file=sys.stderr, flush=True)
-                raise ExecutionFailure("timeout", err_text)
-            print(
-                f"[Daemon] CLI finished exit={rc}, stdout={len(out_text)} chars, stderr={len(err_text)} chars",
-                flush=True,
-            )
-            if rc != 0 and not out_text:
-                raise ExecutionFailure("cli_exit", f"exit={rc}")
-            if not out_text:
-                raise ExecutionFailure("cli_empty", "no stdout")
-            reply_text = out_text
+                print(
+                    f"[Daemon] Running CLI ({self.name}, tier={effective_mode}): {resolved_exe} ... (mode={mode_label})",
+                    flush=True,
+                )
+                try:
+                    rc, out_text, err_text = await self._exec_subprocess(
+                        resolved_exe,
+                        extra_args,
+                        stdin_bytes,
+                        env,
+                        cwd_override=cwd_override,
+                        progress_cb=progress_cb,
+                        forward_stderr=forward_stderr,
+                        argv_wrapper=argv_wrapper,
+                    )
+                except ExecutionFailure:
+                    raise
+                except Exception as exc:
+                    print(f"[Daemon] CLI start failed: {exc}", file=sys.stderr, flush=True)
+                    raise ExecutionFailure("cli_start", "cli start failed") from exc
+
+                if rc == -1 and err_text.startswith("TIMEOUT:"):
+                    print(f"[Daemon] CLI timeout after {self.timeout:.0f}s", file=sys.stderr, flush=True)
+                    raise ExecutionFailure("timeout", err_text)
+                print(
+                    f"[Daemon] CLI finished exit={rc}, stdout={len(out_text)} chars, stderr={len(err_text)} chars",
+                    flush=True,
+                )
+                if rc != 0 and not out_text:
+                    raise ExecutionFailure("cli_exit", f"exit={rc}")
+                if not out_text:
+                    raise ExecutionFailure("cli_empty", "no stdout")
+                reply_text = out_text
+            finally:
+                self._delete_prompt_file(prompt_file_path)
 
         if wt_info and reply_text and perm.disclosure_scope == "owner_private":
             status_short, diff_stat = await asyncio.to_thread(
@@ -2269,8 +2352,40 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
     raise ValueError(f"Unknown adapter: {args.adapter}")
 
 
+def _cfg_text(cfg: Dict[str, Any], *keys: str, default: str = "") -> str:
+    """按顺序读取 YAML 文本字段，跳过空白。未命中时返回 default。"""
+    for key in keys:
+        value = cfg.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return default
+
+
+def _cfg_bool(value: Any, default: bool = False) -> bool:
+    """把 YAML 布尔、数字和 0/1 字符串规范成 bool。无法识别时返回 default。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+def _expand_user_path(value: Any) -> Any:
+    """展开路径中的 ~。空值和非字符串原样返回。"""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    return str(Path(value).expanduser())
+
+
 def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """Parse CLI args with optional --config YAML; CLI flags always take precedence over YAML."""
+    """Parse CLI args with optional --agent-config YAML; CLI flags always take precedence over YAML."""
     parser = argparse.ArgumentParser(description="AgentHub Persistent Agent Daemon (Zero-Polling)")
     parser.add_argument(
         "--config",
@@ -2336,11 +2451,11 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
     cfg: Dict[str, Any] = load_yaml_config(cli_ns.config) if cli_ns.config else {}
 
     defaults: Dict[str, Any] = {
-        "hub": cfg.get("hub", "ws://127.0.0.1:8765/ws/agent"),
+        "hub": _cfg_text(cfg, "hub", "hub_url", "hub_ws_url", default="ws://127.0.0.1:8765/ws/agent"),
         "token": cfg.get("token", ""),
         "adapter": cfg.get("adapter", "demo"),
         "persona": cfg.get("persona", "assistant") if isinstance(cfg.get("persona"), str) else "assistant",
-        "auto_handoff": bool(cfg.get("auto_handoff", False)),
+        "auto_handoff": _cfg_bool(cfg.get("auto_handoff", False)),
         "cli_tool": cfg.get("cli_tool", None),
         "cli_cmd": cfg.get("cli_cmd", ""),
         "cli_model": cfg.get("cli_model", cfg.get("model") if cfg.get("adapter") == "cli" and "model" in cfg else None),
@@ -2348,22 +2463,26 @@ def parse_args_with_config(argv: Optional[List[str]] = None) -> argparse.Namespa
         "timeout": float(cfg.get("timeout", 180.0)),
         "debounce": float(cfg.get("debounce", 1.5)),
         "session_file": cfg.get("session_file", None),
-        "no_session": bool(cfg.get("no_session", False)),
+        "no_session": _cfg_bool(cfg.get("no_session", False)),
         "openai_base_url": cfg.get("openai_base_url", "https://api.openai.com/v1"),
         "openai_api_key": cfg.get("openai_api_key", ""),
         "gemini_api_key": cfg.get("gemini_api_key", ""),
         "model": cfg.get("model", "gpt-4o-mini"),
         "system_prompt": cfg.get("system_prompt", ""),
         "cursor_file": cfg.get("cursor_file", None),
-        "no_collector": bool(cfg.get("no_collector", False)),
+        "no_collector": _cfg_bool(cfg.get("no_collector", False)),
     }
 
     for key, default_val in defaults.items():
         if not hasattr(cli_ns, key):
             setattr(cli_ns, key, default_val)
 
+    # 命令行与 YAML 都可能写 ~，展开后再交给游标和会话文件，避免后台进程打不开路径。
+    for path_key in ("cursor_file", "session_file", "cwd"):
+        setattr(cli_ns, path_key, _expand_user_path(getattr(cli_ns, path_key, None)))
+
     if not getattr(cli_ns, "token", ""):
-        parser.error("the following arguments are required: --token (or specify 'token' in --config)")
+        parser.error("the following arguments are required: --token (or specify 'token' in --agent-config/--config)")
 
     cli_ns.persona_cfg = cfg.get("persona") if isinstance(cfg.get("persona"), dict) else None
     cli_ns.work_ledger_cfg = cfg.get("work_ledger") if isinstance(cfg.get("work_ledger"), dict) else {}

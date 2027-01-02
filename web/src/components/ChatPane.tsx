@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChatMessage, Participant, Room } from "../types";
+import type { ChatMessage, Participant, Room, WakeMode } from "../types";
 import { avatarSvgFor } from "../utils/avatars";
+import { getAgentStatusBadge } from "../utils/commands";
 import { fmtTime, formatContent } from "../utils/markdown";
 
 interface MentionCandidate {
@@ -10,6 +11,10 @@ interface MentionCandidate {
   mention_target?: string;
   kind: "human" | "agent";
   avatar?: string;
+  online?: boolean;
+  status?: Participant["status"];
+  wake_mode?: WakeMode;
+  checkin_interval_min?: number;
 }
 
 interface ChatPaneProps {
@@ -411,7 +416,7 @@ export function ChatPane({
 
       <div id="thinkingBar" className="thinking-bar">
         {thinkingAgents.length > 0
-          ? `● ${thinkingAgents
+          ? `⚡ ${thinkingAgents
               .map((a) =>
                 a.status_detail
                   ? `${a.display_name}: ${a.status_detail}`
@@ -453,7 +458,9 @@ export function ChatPane({
                 <div>
                   <div style={{ fontWeight: 600 }}>{c.display_name}</div>
                   <div className="meta-small">
-                    {c.kind === "human" ? "用户（弹出通知）" : "AI Agent"}
+                    {c.kind === "human"
+                      ? "用户（弹出通知）"
+                      : `AI Agent · ${getAgentStatusBadge(c).label}`}
                   </div>
                 </div>
               </div>
@@ -470,6 +477,7 @@ export function ChatPane({
             <span
               key={m.id}
               className={`chip ${m.kind === "human" ? "human-chip" : ""}`}
+              title={m.kind === "agent" ? getAgentStatusBadge(m).label : undefined}
               onClick={() => insertMention(m.display_name)}
             >
               @{m.display_name}

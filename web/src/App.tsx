@@ -25,6 +25,7 @@ import type {
 } from "./types";
 import { api } from "./utils/api";
 import { avatarSvgFor } from "./utils/avatars";
+import { getAgentStatusBadge } from "./utils/commands";
 import { fmtTime } from "./utils/markdown";
 import {
   applyFontScale,
@@ -532,11 +533,26 @@ export function App() {
         });
         notifyIfMentioned(msg, event.room_name, event.mentioned_human_ids || []);
       } else if (event.type === "agent.offline_queued") {
-        showToast(
-          "对方电脑当前离线",
-          `「${event.agent_name || "Bot"}」当前离线，消息已排队，上线后自动处理`,
-          event.room_id || null,
-        );
+        const matchedAgent = event.agent_id
+          ? stateRef.current.participants.find((p) => p.id === event.agent_id)
+          : undefined;
+        const effectiveWakeMode = event.wake_mode || matchedAgent?.wake_mode;
+        const agentName = event.agent_name || matchedAgent?.display_name || "Bot";
+        if (effectiveWakeMode === "cron_poll") {
+          const interval =
+            event.checkin_interval_min || matchedAgent?.checkin_interval_min || 2;
+          showToast(
+            "🕒 定时巡检队列",
+            `@${agentName} 当前为定时巡检模式（每 ${interval} 分钟检查），将在下轮巡检自动回复`,
+            event.room_id || null,
+          );
+        } else {
+          showToast(
+            "对方电脑当前离线",
+            `「${agentName}」当前离线，消息已排队，上线后自动处理`,
+            event.room_id || null,
+          );
+        }
       } else if (event.type === "task.upsert") {
         upsertTask(event.task);
       } else if (event.type === "agent.progress") {
@@ -1261,76 +1277,70 @@ export function App() {
                 </button>
               </div>
             ) : (
-              senderOwnedAgents.map((a) => (
-                <div key={a.id} className="agent-row">
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "8px",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
-                      <div
-                        className="mascot-wrap"
-                        style={{ width: "30px", height: "30px", borderRadius: "9px" }}
-                        dangerouslySetInnerHTML={{
-                          __html: avatarSvgFor(a, "agent", `${a.display_name} ${a.handle}`),
-                        }}
-                      />
-                      <div style={{ minWidth: 0 }}>
-                        <strong
-                          style={{
-                            display: "block",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {a.display_name}
-                        </strong>
-                        <span className="meta-small">@{a.handle}</span>
-                      </div>
-                    </div>
-                    <span
+              senderOwnedAgents.map((a) => {
+                const badge = getAgentStatusBadge(a);
+                return (
+                  <div key={a.id} className="agent-row">
+                    <div
                       style={{
-                        color: a.online ? "var(--green)" : "var(--muted)",
-                        fontSize: "12px",
-                        fontWeight: 600,
-                        flexShrink: 0,
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: "8px",
                       }}
                     >
-                      ● {a.status === "thinking" ? "思考中" : a.online ? "在线" : "离线"}
-                    </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                        <div
+                          className="mascot-wrap"
+                          style={{ width: "30px", height: "30px", borderRadius: "9px" }}
+                          dangerouslySetInnerHTML={{
+                            __html: avatarSvgFor(a, "agent", `${a.display_name} ${a.handle}`),
+                          }}
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <strong
+                            style={{
+                              display: "block",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {a.display_name}
+                          </strong>
+                          <span className="meta-small">@{a.handle}</span>
+                        </div>
+                      </div>
+                      <span className={`agent-status-badge ${badge.state}`}>{badge.label}</span>
+                    </div>
+                    <div style={{ display: "flex", gap: "6px", marginTop: "8px", alignItems: "center" }}>
+                      <select
+                        style={{ marginTop: 0, flex: 1 }}
+                        value={a.trigger_mode || "mention"}
+                        onChange={(e) => void api.updateAgentTriggerMode(a.id, e.target.value)}
+                      >
+                        <option value="mention">唤醒策略：仅 @提及</option>
+                        <option value="human_only">唤醒策略：仅人类消息</option>
+                        <option value="all">唤醒策略：全部消息</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() => void handleShowAgentCommand(a.id)}
+                      >
+                        接入设置
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn danger-pill"
+                        onClick={() => void handleDeleteAgent(a.id, a.display_name)}
+                      >
+                        删除
+                      </button>
+                    </div>
                   </div>
-                  <div style={{ display: "flex", gap: "6px", marginTop: "8px", alignItems: "center" }}>
-                    <select
-                      style={{ marginTop: 0, flex: 1 }}
-                      value={a.trigger_mode || "mention"}
-                      onChange={(e) => void api.updateAgentTriggerMode(a.id, e.target.value)}
-                    >
-                      <option value="mention">唤醒策略：仅 @提及</option>
-                      <option value="human_only">唤醒策略：仅人类消息</option>
-                      <option value="all">唤醒策略：全部消息</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => void handleShowAgentCommand(a.id)}
-                    >
-                      启动命令
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-btn danger-pill"
-                      onClick={() => void handleDeleteAgent(a.id, a.display_name)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -1623,6 +1633,7 @@ export function App() {
       <AgentModal
         open={agentModalState.open}
         initialAgent={agentModalState.initialAgent}
+        participants={participants}
         currentRoomId={currentRoomId}
         currentUser={actingUser}
         lanIp={lanIp}
