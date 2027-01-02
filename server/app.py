@@ -2264,14 +2264,18 @@ def create_app(
         inm = (request.headers.get("If-None-Match") or "").strip()
         if inm and (inm == etag_header or inm.strip('"') == etag):
             return web.Response(status=304, headers={"ETag": etag_header})
+        headers = {
+            "ETag": etag_header,
+            "Content-Disposition": 'attachment; filename="daemon-bundle.tar.gz"',
+            "Cache-Control": "public, max-age=60",
+        }
+        if request.method == "HEAD":
+            headers["Content-Type"] = "application/gzip"
+            return web.Response(status=200, headers=headers)
         return web.Response(
             body=body,
             content_type="application/gzip",
-            headers={
-                "ETag": etag_header,
-                "Content-Disposition": 'attachment; filename="daemon-bundle.tar.gz"',
-                "Cache-Control": "public, max-age=60",
-            },
+            headers=headers,
         )
 
     async def install_bot_cli(_: web.Request) -> web.Response:
@@ -2449,10 +2453,27 @@ def create_app(
         hub_url = _public_base_url(request)
         daemon_sh = f"{hub_url}/install/daemon.sh?code={code}&tool={tool}&service={svc_flag}&no_collector={nc_flag}"
         daemon_ps1 = f"{hub_url}/install/daemon.ps1?code={code}&tool={tool}&service={svc_flag}&no_collector={nc_flag}"
+        no_collector_flag = " --no-collector" if nc_flag == "1" else ""
+        add_cli_cmd = f'agenthub add {code} --hub "{hub_url}" --tool {tool}{no_collector_flag}'
         md = (
             f"# AgentHub 自动代装指南（@{agent['handle']} · {agent['display_name']}）\n\n"
-            f"请作为本机 AI 助手，按以下步骤全自动完成 AgentHub 常驻 Daemon 安装并回报上线状态：\n\n"
-            f"## 1. 判断当前操作系统并执行一键安装脚本\n\n"
+            f"请作为本机 AI 助手，按以下步骤全自动完成 AgentHub 接入并回报上线状态：\n\n"
+            f"## 第 1 步（先检查）：本机是否已安装 `agenthub` CLI（1 秒增量接入）\n\n"
+            f"请先检查本机是否已有官方 `agenthub` CLI：\n"
+            f"- **macOS / Linux**：`command -v agenthub`（或 `[ -x \"$HOME/.local/bin/agenthub\" ]`）\n"
+            f"- **Windows (PowerShell)**：`Get-Command agenthub -ErrorAction SilentlyContinue`"
+            f"（或 `Test-Path \"$env:USERPROFILE\\.local\\bin\\agenthub.cmd\"`）\n\n"
+            f"### 情况 A：`agenthub` 已安装（本机第 2、3… 个 Bot 走此快速通道）\n\n"
+            f"**不要**重新下载安装器，也**不要**重新执行 `uv sync`！直接运行 1 秒增量挂载命令：\n\n"
+            f"```sh\n"
+            f"{add_cli_cmd}\n"
+            f"```\n\n"
+            f"- 该命令会自动兑换一次性配对码 `{code}`，将凭证写入 `~/.agenthub/bots/{agent['handle']}.yaml`（权限 `0600`），"
+            f"并热加载进本机已运行的单机 `DaemonSupervisor`，对已有 Bot 零停机。\n"
+            f"- 完成后运行 `agenthub status` 或 `agenthub list` 确认 `@{agent['handle']}` 已在线。\n\n"
+            f"### 情况 B：`agenthub` 尚未安装（本机第 1 个 Bot）\n\n"
+            f"运行零 Clone 一键安装脚本，它会自动安装受管 `uv`、版本化运行时（`~/.agenthub/runtime/versions/<etag>/`）、"
+            f"`agenthub` CLI，以及单机后台宿主守护进程（Windows `AgentHub-Host` / macOS `fun.agenthub.supervisor` / Linux `agenthub-supervisor.service`）：\n\n"
             f"- **macOS / Linux**：\n"
             f"  ```sh\n"
             f'  curl -fsSL "{daemon_sh}" | sh\n'
@@ -2461,15 +2482,24 @@ def create_app(
             f"  ```powershell\n"
             f'  irm "{daemon_ps1}" | iex\n'
             f"  ```\n\n"
-            f"## 2. 等待安装与 15 秒在线自检完成\n\n"
-            f"- 脚本会自动准备受管 `uv` 与运行环境、免 Clone 拉取 `/install/daemon-bundle.tar.gz`，"
+            f"## 第 2 步：等待安装与 15 秒在线自检完成\n\n"
+            f"- 安装器会免 Clone 拉取 `/install/daemon-bundle.tar.gz`（配合 `ETag` 检查实现零重复下载），"
             f"并原子消费一次性配对码 `{code}` 将凭证安全落盘至 `~/.agenthub/bots/{agent['handle']}.yaml`。\n"
-            f"- 当 `service={svc_flag}` 为 `1` 时，会自动注册为无感后台常驻服务（关终端/重启不掉线）。\n"
+            f"- 当 `service={svc_flag}` 为 `1` 时，会自动注册单机后台宿主守护进程（关终端/重启不掉线）。\n"
             f"- 等待脚本输出 15 秒真连接自检结果（验证 `GET {hub_url}/api/bot/v1/whoami` 中 `ws_online == true`）。\n\n"
-            f"## 3. 向用户汇报结果\n\n"
+            f"## 第 3 步：向用户汇报结果\n\n"
             f"- 若自检通过，明确告知用户：**@{agent['handle']}（{agent['display_name']}）已实时上线并由后台守护**。\n"
-            f"- 若自检超时，请直接展示脚本输出的末尾 15 行日志并协助排查（如 `{tool}` CLI 是否已登录）。\n"
-            f"- 日常管理命令：`agenthub-bot status` / `logs` / `restart` / `stop` / `uninstall`。\n"
+            f"- 若自检超时，请直接展示脚本输出的末尾 15 行日志并协助排查（如 `{tool}` CLI 是否已登录）。\n\n"
+            f"## 日常管理命令（官方 `agenthub` CLI）\n\n"
+            f"- `agenthub status`：查看单机宿主与各 Bot 在线状态\n"
+            f"- `agenthub list`：列出本机已接入的 Bot\n"
+            f"- `agenthub logs [handle]`：查看宿主或指定 Bot 日志\n"
+            f"- `agenthub doctor`：诊断环境、运行时版本与连通性\n"
+            f"- `agenthub restart [handle]`：重启宿主或指定 Bot\n"
+            f"- `agenthub remove <handle>`：移除本机已接入的 Bot\n"
+            f"- `agenthub update`：检查并升级到最新运行时（`HEAD /install/daemon-bundle.tar.gz` + 版本化目录，升级不锁文件）\n"
+            f"- `agenthub autostart status`：查看后台自启状态\n"
+            f"- 兼容说明：`agenthub-bot` 仍保留为兼容别名（例如 `agenthub-bot status`）。\n"
         )
         return web.Response(
             text=md,
@@ -3137,7 +3167,8 @@ def create_app(
     app.router.add_get("/sw.js", serve_sw)
     app.router.add_get("/favicon.svg", serve_favicon)
     app.router.add_get("/icons/{name}", serve_icon)
-    app.router.add_get("/install/daemon-bundle.tar.gz", install_daemon_bundle)
+    app.router.add_get("/install/daemon-bundle.tar.gz", install_daemon_bundle, allow_head=False)
+    app.router.add_head("/install/daemon-bundle.tar.gz", install_daemon_bundle)
     app.router.add_get("/install/bot_cli.py", install_bot_cli)
     app.router.add_get("/install/daemon.sh", install_daemon_sh)
     app.router.add_get("/install/daemon.ps1", install_daemon_ps1)

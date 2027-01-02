@@ -97,6 +97,21 @@ def test_onboard_code_lifecycle_and_atomic_exchange(tmp_path: Path) -> None:
                 assert "mode=webhook&preset=grokbot" in d1["urls"]["webhook_skill_md"]
                 assert "mode=cron&interval=5m" in d1["urls"]["cron_skill_md"]
 
+                # daemon-setup.md fast-path (agenthub CLI already installed): 1-second add
+                fast_md = await anon.get(
+                    f"/api/onboard/{code1}/daemon-setup.md", headers=fwd_headers
+                )
+                assert fast_md.status == 200
+                fast_text = await fast_md.text()
+                assert (
+                    f'agenthub add {code1} --hub "https://hub.example.com:20191" '
+                    "--tool codebuddy --no-collector"
+                ) in fast_text
+                assert "command -v agenthub" in fast_text
+                assert "Get-Command agenthub -ErrorAction SilentlyContinue" in fast_text
+                assert "uv sync" in fast_text
+                assert "DaemonSupervisor" in fast_text
+
                 # Re-issuing invalidates previous unredeemed code for the same agent
                 r2 = await owner.post(
                     "/api/agents/agent-architect/onboard-code",
@@ -121,6 +136,22 @@ def test_onboard_code_lifecycle_and_atomic_exchange(tmp_path: Path) -> None:
                     setup_text = await setup_md.text()
                     assert f"https://hub.example.com:20191/install/daemon.sh?code={code2}" in setup_text
                     assert f"https://hub.example.com:20191/install/daemon.ps1?code={code2}" in setup_text
+                    assert (
+                        f'agenthub add {code2} --hub "https://hub.example.com:20191" '
+                        "--tool grok"
+                    ) in setup_text
+                    assert "--no-collector" not in setup_text
+                    for cli_cmd in (
+                        "agenthub status",
+                        "agenthub list",
+                        "agenthub logs [handle]",
+                        "agenthub doctor",
+                        "agenthub restart [handle]",
+                        "agenthub remove <handle>",
+                        "agenthub update",
+                        "agenthub autostart status",
+                    ):
+                        assert cli_cmd in setup_text
 
                 wh_skill = await anon.get(
                     f"/api/onboard/{code2}/SKILL.md?mode=webhook&preset=grokbot",
@@ -208,6 +239,19 @@ def test_install_distribution_endpoints_and_injection_guard(tmp_path: Path) -> N
 
                 resp_304 = await client.get("/install/daemon-bundle.tar.gz", headers={"If-None-Match": etag})
                 assert resp_304.status == 304
+
+                # HEAD /install/daemon-bundle.tar.gz: exact ETag, empty body, 304 with If-None-Match
+                head_resp = await client.head("/install/daemon-bundle.tar.gz")
+                assert head_resp.status == 200
+                assert head_resp.headers.get("ETag") == etag
+                assert await head_resp.read() == b""
+
+                head_304 = await client.head(
+                    "/install/daemon-bundle.tar.gz", headers={"If-None-Match": etag}
+                )
+                assert head_304.status == 304
+                assert head_304.headers.get("ETag") == etag
+                assert await head_304.read() == b""
 
                 # 2. bot_cli.py returns valid Python
                 cli_resp = await client.get("/install/bot_cli.py")

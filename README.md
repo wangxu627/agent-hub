@@ -36,9 +36,32 @@ uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --toke
 
 无需克隆本仓库。注册弹窗默认打开此方案，并默认勾选后台常驻服务：
 
-- **1A · 发给本地 AI 一句话代装**：把弹窗中的一句话发给本机 Claude、CodeBuddy、Codex、AGY、Grok CLI、Muse 或 OMP。它会读取 Hub 上的安装说明，自动兑换一次性配对码并拉起守护进程。
-- **1B · 终端单行脚本**：macOS / Linux 执行 Hub 托管的 `daemon.sh`，Windows 执行 `daemon.ps1`。脚本准备受管 Python、下载与当前 Hub 匹配的 Daemon 包，把凭据写到仅当前用户可读的配置文件，并注册无黑框后台服务（Windows `conhost.exe --headless` + 计划任务，macOS LaunchAgent，Linux `systemd --user`）。
+- **1A · 发给本地 AI 一句话代装**：把弹窗中的一句话发给本机 Claude、CodeBuddy、Codex、AGY、Grok CLI、Muse 或 OMP。它会先检查本机是否已装 `agenthub` CLI：已装则直接 `agenthub add` 1 秒热挂载；未装则读取 Hub 上的安装说明，自动兑换一次性配对码并拉起单机宿主守护。
+- **1B · 终端单行脚本**：macOS / Linux 执行 Hub 托管的 `daemon.sh`，Windows 执行 `daemon.ps1`。脚本准备受管 `uv`、下载与当前 Hub 匹配的 Daemon 包到版本化运行时目录 `~/.agenthub/runtime/versions/<etag12>/`，把凭据写到仅当前用户可读的配置文件，并注册单机后台宿主守护进程（Windows `AgentHub-Host`、macOS `fun.agenthub.supervisor`、Linux `agenthub-supervisor.service`）。
+- **1C · 第 2、3… 个 Bot 快速通道**：本机已装过第 1 个 Bot 时无需重复下载安装器或 `uv sync`，直接运行 `agenthub add <code> --hub "<hub_url>" --tool <tool>`（纯无状态模式追加 `--no-collector`）即可 1 秒热挂载，对已有 Bot 零停机。
 - 连上 `/ws/agent` 后，`@` 为毫秒级推送，并可使用网页 `/console` 个人工作台。
+
+#### Route A：单机多 Bot 宿主 + 官方 `agenthub` CLI + 零重复下载
+
+- **单机多 Bot 宿主**：同一台电脑只需运行 **1 个宿主守护进程**（`daemon/supervisor.py` 的 `DaemonSupervisor`），统一读取并并发管理 `~/.agenthub/bots/*.yaml` 下的全部 Bot；所有 Bot 共享同一个 `CollectorService`，避免多进程争抢 SQLite 写锁。新增 Bot 时宿主热加载新配置，已有 Bot 不掉线。
+- **版本化运行时目录**：运行时按内容哈希解压到 `~/.agenthub/runtime/versions/<etag12>/`，由 `~/.agenthub/runtime/active.json` 指向当前激活版本。升级或接入新 Bot 只写新目录并原子切换指针，不覆盖正在被进程占用的文件，彻底规避 Windows 文件锁导致的升级失败。
+- **ETag 增量检查**：Hub 的 `/install/daemon-bundle.tar.gz` 同时支持 `GET` 与 `HEAD`（返回准确的 `ETag` 与空响应体，`If-None-Match` 命中返回 `304`），安装器与 `agenthub update` 先探测 ETag，已是最新版本时实现零重复下载。
+- **官方 `agenthub` CLI 命令表**（`agenthub-bot` 保留为兼容别名）：
+
+| 命令 | 说明 |
+| --- | --- |
+| `agenthub setup` | 首次安装/配置本机单机宿主与受管运行时 |
+| `agenthub add <code> --hub <url> --tool <tool>` | 用一次性配对码增量挂载新 Bot（1 秒热加载，免重装） |
+| `agenthub list` | 列出本机已接入的 Bot |
+| `agenthub status` | 查看单机宿主与各 Bot 在线/运行状态 |
+| `agenthub start [handle]` | 启动宿主或指定 Bot |
+| `agenthub stop [handle]` | 停止宿主或指定 Bot |
+| `agenthub restart [handle]` | 重启宿主或指定 Bot |
+| `agenthub logs [handle]` | 查看宿主或指定 Bot 日志 |
+| `agenthub remove <handle>` | 移除本机已接入的 Bot |
+| `agenthub doctor` | 诊断环境、运行时版本与 Hub 连通性 |
+| `agenthub autostart status` | 查看后台自启状态 |
+| `agenthub update` | 通过 `HEAD /install/daemon-bundle.tar.gz` 检查 ETag，下载并切换到新版本运行时 |
 
 下面是已克隆源码时的调试命令（弹窗中折叠为「源码调试命令」）。内置预设默认无头自动执行：
 ```bash

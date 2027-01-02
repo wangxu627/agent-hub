@@ -5,6 +5,7 @@ import { avatarSvg, avatarSvgFor, BOT_AVATAR_MAP, BOT_AVATARS } from "../utils/a
 import {
   buildAgentCommands,
   buildCronInstallPrompt,
+  buildDaemonAddCliCommand,
   buildDaemonAiPrompt,
   buildDaemonUnixCommand,
   buildDaemonWindowsCommand,
@@ -260,6 +261,8 @@ export function AgentModal({
         ? buildDaemonUnixCommand(promptOpts)
         : buildDaemonWindowsCommand(promptOpts)
     : "";
+
+  const daemonAddCliCommand = resultAgent ? buildDaemonAddCliCommand(promptOpts) : "";
 
   const webhookDisplayText = resultAgent
     ? buildWebhookInstallPrompt(resultAgent, promptOpts)
@@ -747,6 +750,32 @@ export function AgentModal({
                       完成
                     </button>
                   </div>
+
+                  <details className="wizard-details">
+                    <summary>⚡ 本机已装过第 1 个 Bot？1 秒增量挂载命令（免重装）</summary>
+                    <div className="wizard-details-body">
+                      <div className="meta-small">
+                        本机已运行 agenthub 单机宿主时，无需重新下载安装器或 uv sync，直接运行以下命令即可热挂载新
+                        Bot（对已有 Bot 零停机）：
+                      </div>
+                      <div className="code-box">{daemonAddCliCommand}</div>
+                      <div className="wizard-details-actions">
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() =>
+                            void copyText(
+                              daemonAddCliCommand,
+                              "已复制 1 秒增量挂载命令",
+                              "在终端粘贴运行即可热加载到本机单机 DaemonSupervisor",
+                            )
+                          }
+                        >
+                          复制增量挂载命令
+                        </button>
+                      </div>
+                    </div>
+                  </details>
 
                   <details className="wizard-details">
                     <summary>已在本地 clone 仓库？查看源码目录 uv run 调试命令</summary>
