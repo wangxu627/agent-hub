@@ -32,6 +32,13 @@ export const api = {
 
   logout: () => jsonReq<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
 
+  changePassword: (old_password: string, new_password: string) =>
+    jsonReq<{ ok: boolean }>("/api/auth/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old_password, new_password }),
+    }),
+
   adminCreateUser: (payload: {
     handle: string;
     display_name: string;

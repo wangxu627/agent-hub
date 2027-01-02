@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, Participant, Room } from "../types";
 import { avatarSvgFor } from "../utils/avatars";
 import { fmtTime, formatContent } from "../utils/markdown";
@@ -28,6 +28,12 @@ interface ChatPaneProps {
   onOpenTodoBoard: () => void;
   todoUnclaimedCount?: number;
   externalInsertMention?: { name: string; seq: number } | null;
+  isMobile?: boolean;
+  isTablet?: boolean;
+  otherRoomsUnreadCount?: number;
+  onMobileBack?: () => void;
+  onOpenRoomInfo?: () => void;
+  onOpenInspectorDrawer?: () => void;
 }
 
 export function ChatPane({
@@ -46,12 +52,32 @@ export function ChatPane({
   onOpenTodoBoard,
   todoUnclaimedCount = 0,
   externalInsertMention,
+  isMobile = false,
+  isTablet = false,
+  otherRoomsUnreadCount = 0,
+  onMobileBack,
+  onOpenRoomInfo,
+  onOpenInspectorDrawer,
 }: ChatPaneProps) {
   const [inputVal, setInputVal] = useState("");
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const adjustTextareaHeight = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxHeight = isMobile ? 108 : 104;
+    const nextHeight = Math.min(el.scrollHeight, maxHeight);
+    el.style.height = `${Math.max(nextHeight, 24)}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? "auto" : "hidden";
+  }, [isMobile]);
+
+  useEffect(() => {
+    adjustTextareaHeight();
+  }, [inputVal, adjustTextareaHeight]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
@@ -64,6 +90,7 @@ export function ChatPane({
     setMentionActiveIdx(0);
     inputRef.current?.focus();
   }, [externalInsertMention]);
+
   const humanCount = roomMembers.filter((m) => m.kind === "human").length;
   const agentCount = roomMembers.filter((m) => m.kind === "agent").length;
 
@@ -122,7 +149,12 @@ export function ChatPane({
     if (!trimmed) return;
     setMentionQuery(null);
     const ok = await onSendMessage(trimmed);
-    if (ok) setInputVal("");
+    if (ok) {
+      setInputVal("");
+      if (inputRef.current) {
+        inputRef.current.style.height = "auto";
+      }
+    }
   };
 
   const handleMessageClick = (e: React.MouseEvent<HTMLElement>) => {
@@ -156,88 +188,162 @@ export function ChatPane({
   }
 
   return (
-    <main className="panel">
-      <header className="chat-header">
-        <div>
-          <h2 id="roomTitle"># {room?.name || "综合协作群"}</h2>
-          <p id="roomDesc">
-            {room?.description || ""} · {humanCount} 位用户 · {agentCount} 个 Agent
-          </p>
-        </div>
-        <div className="header-actions">
+    <main className={`panel chat-panel ${isMobile ? "mobile-chat-panel" : ""}`}>
+      {isMobile ? (
+        <header className="chat-header mobile-chat-header">
           <button
             type="button"
-            id="teamTodoBtn"
-            className="icon-tool-btn"
-            onClick={onOpenTodoBoard}
-            title="进入 Team Todo 协作看板"
-            aria-label="进入 Team Todo 协作看板"
+            className="mobile-back-btn"
+            onClick={onMobileBack}
+            aria-label="返回消息列表"
           >
             <svg
-              width="17"
-              height="17"
+              width="20"
+              height="20"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2"
+              strokeWidth="2.2"
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
             >
-              <rect x="3" y="3" width="18" height="18" rx="3" />
-              <path d="M8 7v10" />
-              <path d="M12 7v6" />
-              <path d="M16 7v8" />
+              <path d="M15 18l-6-6 6-6" />
             </svg>
-            {todoUnclaimedCount > 0 && (
-              <span className="icon-tool-badge" title={`${todoUnclaimedCount} 条待认领任务`}>
-                {todoUnclaimedCount > 99 ? "99+" : todoUnclaimedCount}
-              </span>
+            {otherRoomsUnreadCount > 0 && (
+              <span className="mobile-back-dot" title={`${otherRoomsUnreadCount} 条其他频道未读`} />
             )}
           </button>
-          <span
-            id="inviteCodeBadge"
-            className="invite-pill"
-            onClick={onCopyInviteCode}
-            title="点击复制群组邀请码"
-          >
-            邀请码: <strong>{room?.invite_code || "-"}</strong>
-          </span>
-          <button
-            type="button"
-            id="notifyBtn"
-            className={notifyBtnClass}
-            onClick={onRequestNotify}
-          >
-            {notifyBtnLabel}
-          </button>
-          <button type="button" className="pill-btn" onClick={onOpenInviteMembers}>
-            + 拉人/Agent入群
-          </button>
-        </div>
-      </header>
+
+          <div className="mobile-chat-title-wrap" onClick={onOpenRoomInfo}>
+            <h2 id="roomTitle"># {room?.name || "综合协作群"}</h2>
+            <p id="roomDesc" className={thinkingAgents.length > 0 ? "thinking-subtitle" : ""}>
+              {thinkingAgents.length > 0
+                ? `⚡ ${thinkingAgents[0].display_name} 正在思考...`
+                : `${humanCount} 人 · ${agentCount} Agent`}
+            </p>
+          </div>
+
+          <div className="mobile-header-actions">
+            <button
+              type="button"
+              id="teamTodoBtn"
+              className="icon-tool-btn"
+              onClick={onOpenTodoBoard}
+              title="Team Todo 协作看板"
+              aria-label="Team Todo 协作看板"
+            >
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <path d="M8 7v10" />
+                <path d="M12 7v6" />
+                <path d="M16 7v8" />
+              </svg>
+              {todoUnclaimedCount > 0 && (
+                <span className="icon-tool-badge">
+                  {todoUnclaimedCount > 99 ? "99+" : todoUnclaimedCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="icon-tool-btn"
+              onClick={onOpenRoomInfo}
+              title="群详情与成员"
+              aria-label="群详情与成员"
+            >
+              <span style={{ fontSize: "18px", lineHeight: 1, fontWeight: 700 }}>⋯</span>
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="chat-header">
+          <div style={{ minWidth: 0 }}>
+            <h2 id="roomTitle"># {room?.name || "综合协作群"}</h2>
+            <p id="roomDesc">
+              {room?.description || ""} · {humanCount} 位用户 · {agentCount} 个 Agent
+            </p>
+          </div>
+          <div className="header-actions">
+            <button
+              type="button"
+              id="teamTodoBtn"
+              className="icon-tool-btn"
+              onClick={onOpenTodoBoard}
+              title="进入 Team Todo 协作看板"
+              aria-label="进入 Team Todo 协作看板"
+            >
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <path d="M8 7v10" />
+                <path d="M12 7v6" />
+                <path d="M16 7v8" />
+              </svg>
+              {todoUnclaimedCount > 0 && (
+                <span className="icon-tool-badge" title={`${todoUnclaimedCount} 条待认领任务`}>
+                  {todoUnclaimedCount > 99 ? "99+" : todoUnclaimedCount}
+                </span>
+              )}
+            </button>
+            <span
+              id="inviteCodeBadge"
+              className="invite-pill"
+              onClick={onCopyInviteCode}
+              title="点击复制群组邀请码"
+            >
+              邀请码: <strong>{room?.invite_code || "-"}</strong>
+            </span>
+            <button
+              type="button"
+              id="notifyBtn"
+              className={notifyBtnClass}
+              onClick={onRequestNotify}
+            >
+              {notifyBtnLabel}
+            </button>
+            <button type="button" className="pill-btn" onClick={onOpenInviteMembers}>
+              + 拉人/Agent入群
+            </button>
+            {isTablet && onOpenInspectorDrawer && (
+              <button
+                type="button"
+                className="icon-tool-btn"
+                onClick={onOpenInspectorDrawer}
+                title="打开右侧协作面板"
+                aria-label="打开右侧协作面板"
+              >
+                <span style={{ fontSize: "18px", lineHeight: 1, fontWeight: 700 }}>⋯</span>
+              </button>
+            )}
+          </div>
+        </header>
+      )}
 
       <section id="messages" className="messages" onClick={handleMessageClick}>
         {!messages.length ? (
-          <div
-            style={{
-              color: "var(--muted)",
-              textAlign: "center",
-              marginTop: "65px",
-              fontSize: "14px",
-            }}
-          >
-            <div
-              style={{
-                fontSize: "19px",
-                fontWeight: 700,
-                color: "var(--text)",
-                marginBottom: "8px",
-              }}
-            >
-              欢迎来到当前群聊
-            </div>
-            输入 <span className="marker">@</span> 可用方向键 ↑↓ 选择用户或 Agent，按 Enter 确认！
+          <div className="empty-messages-state">
+            <div className="empty-messages-title">欢迎来到当前群聊</div>
+            输入 <span className="marker">@</span> 可快速提及群内成员或 AI Agent！
           </div>
         ) : (
           messages.map((m) => {
@@ -270,22 +376,24 @@ export function ChatPane({
                 />
                 <div className="msg-bubble">
                   <div className="msg-meta">
-                    <strong>{m.sender_name}</strong>
-                    <span className={`tag ${m.sender_kind}`}>
-                      {m.sender_kind === "agent" ? "Agent" : "用户"}
-                    </span>
-                    {m.agent_hop > 0 && <span className="tag hop">接力 #{m.agent_hop}</span>}
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      style={{ padding: "1px 7px", fontSize: "10px", marginLeft: "4px" }}
-                      onClick={() => onCreateTaskFromMessage(m)}
-                    >
-                      转待审任务
-                    </button>
-                    <span className="handle" style={{ marginLeft: "auto" }}>
-                      {fmtTime(m.created_at)}
-                    </span>
+                    <div className="msg-meta-left">
+                      <strong className="msg-sender-name">{m.sender_name}</strong>
+                      <span className={`tag ${m.sender_kind}`}>
+                        {m.sender_kind === "agent" ? "Agent" : "用户"}
+                      </span>
+                      {m.agent_hop > 0 && <span className="tag hop">接力 #{m.agent_hop}</span>}
+                    </div>
+                    <div className="msg-meta-right">
+                      <button
+                        type="button"
+                        className="msg-task-btn"
+                        title="转为待我审阅任务"
+                        onClick={() => onCreateTaskFromMessage(m)}
+                      >
+                        {isMobile ? "转待审" : "转待审任务"}
+                      </button>
+                      <span className="handle">{fmtTime(m.created_at)}</span>
+                    </div>
                   </div>
                   <div
                     className="msg-text"
@@ -332,7 +440,7 @@ export function ChatPane({
                     width: "26px",
                     height: "26px",
                     borderRadius: "8px",
-                    background: "#fff",
+                    background: "var(--surface)",
                   }}
                   dangerouslySetInnerHTML={{
                     __html: avatarSvgFor(
@@ -370,14 +478,21 @@ export function ChatPane({
         </div>
 
         <div className="composer">
-          <input
+          <textarea
             ref={inputRef}
             id="msgInput"
-            type="text"
+            rows={1}
             value={inputVal}
             onChange={(e) => handleInputChange(e.target.value)}
+            onFocus={() => {
+              if (isMobile) {
+                window.setTimeout(() => {
+                  messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+                }, 150);
+              }
+            }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (mentionCandidates.length > 0) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
@@ -403,14 +518,18 @@ export function ChatPane({
                   return;
                 }
               }
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
-            placeholder="输入消息，键入 @ 后可用 ↑↓ 键选择用户或 Agent，Enter/Tab 确认"
+            placeholder={
+              isMobile
+                ? "发消息，输入 @ 可提及成员或 Agent..."
+                : "输入消息（Enter 发送，Shift+Enter 换行，@ 提及成员或 Agent）"
+            }
           />
-          <button type="button" className="btn-black" onClick={() => void handleSend()}>
+          <button type="button" className="btn-black composer-send-btn" onClick={() => void handleSend()}>
             发送
           </button>
         </div>
