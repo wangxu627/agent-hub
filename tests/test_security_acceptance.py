@@ -1839,3 +1839,152 @@ def test_gate12_console_zero_hub_persistence_and_standard_privacy_guard(
 
     asyncio.run(run())
 
+
+def test_gate13_onboard_code_one_time_ssrf_guard_and_botv1_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 13：一次性配对码即焚 + 脚本注入拦截 + Webhook 防 SSRF + HTTP Bot v1 双轴与房间隔离。"""
+    monkeypatch.delenv("AGENTHUB_ALLOW_PRIVATE_WEBHOOKS", raising=False)
+    monkeypatch.delenv("AGENTHUB_ALLOW_HTTP_WEBHOOKS", raising=False)
+
+    async def run() -> None:
+        app = create_app(
+            db_path=str(tmp_path / "gate13.db"),
+            auth_mode="password",
+            todo_data_path=str(tmp_path / "todo.json"),
+        )
+        _prime_alice(app)
+        async with TestServer(app) as server:
+            owner = TestClient(server)
+            alice = TestClient(server)
+            bot = TestClient(server)
+            await owner.start_server()
+            await alice.start_server()
+            await bot.start_server()
+            try:
+                await _login(owner, "me", _owner_password())
+                await _login(alice, "alice", "alice-pass")
+
+                # 1. 配对码单次兑换即焚 + 过期拒绝 + 脚本参数命令注入阻断
+                issued = await owner.post(
+                    "/api/agents/agent-architect/onboard-code",
+                    json={"cli_tool": "claude", "room_id": "general"},
+                )
+                assert issued.status == 200, await issued.text()
+                code = (await issued.json())["code"]
+                assert code.startswith("ob_")
+
+                ex1 = await bot.post(f"/api/onboard/{code}/exchange")
+                assert ex1.status == 200, await ex1.text()
+                ex1_data = await ex1.json()
+                assert ex1_data["ok"] is True
+                assert ex1_data["token"] == "dev-token-architect"
+                assert str(ex1_data["signing_secret"]).startswith("whsec_")
+
+                ex2 = await bot.post(f"/api/onboard/{code}/exchange")
+                assert ex2.status == 410
+                assert (await ex2.json())["error_code"] == "ONBOARD_CODE_INVALID"
+
+                # 过期配对码：daemon-setup.md / SKILL.md / exchange 均返回 410
+                issued_exp = await owner.post("/api/agents/agent-architect/onboard-code", json={})
+                assert issued_exp.status == 200
+                exp_code = (await issued_exp.json())["code"]
+                app["db"].conn.execute(
+                    "UPDATE agent_onboard_codes SET expires_at = ? WHERE code = ?",
+                    (1.0, exp_code),
+                )
+                app["db"].conn.commit()
+                assert (await bot.get(f"/api/onboard/{exp_code}/daemon-setup.md")).status == 410
+                assert (await bot.get(f"/api/onboard/{exp_code}/SKILL.md")).status == 410
+                assert (await bot.post(f"/api/onboard/{exp_code}/exchange")).status == 410
+
+                # 脚本注入字符拦截
+                for bad_query in (
+                    "tool=claude;id",
+                    "tool=$(whoami)",
+                    "code=ob_123%20%26%26%20rm",
+                    "service=1|echo",
+                ):
+                    inj = await bot.get(f"/install/daemon.sh?{bad_query}")
+                    assert inj.status == 400, bad_query
+
+                # 2. Webhook 严格防 SSRF（Bot 端与主人 Web 端均拦截）
+                bot_headers = {"Authorization": f"Bearer {ex1_data['token']}"}
+                ssrf_urls = (
+                    "http://127.0.0.1:20192/hook",
+                    "https://localhost/hook",
+                    "https://169.254.169.254/latest/meta-data",
+                    "https://10.0.0.8/hook",
+                )
+                for bad_url in ssrf_urls:
+                    r_bot = await bot.put(
+                        "/api/bot/v1/wake",
+                        headers=bot_headers,
+                        json={"kind": "webhook", "url": bad_url},
+                    )
+                    assert r_bot.status == 400, (bad_url, await r_bot.text())
+                    assert (await r_bot.json())["error_code"] == "SSRF_BLOCKED", bad_url
+
+                    r_web = await owner.put(
+                        "/api/agents/agent-architect/wake",
+                        json={"kind": "webhook", "url": bad_url},
+                    )
+                    assert r_web.status == 400, (bad_url, await r_web.text())
+                    assert (await r_web.json())["error_code"] == "SSRF_BLOCKED", bad_url
+
+                # 3. HTTP Inbox 不可伪造权限 + 跨私有房间严格隔离
+                posted = await alice.post(
+                    "/api/rooms/general/messages",
+                    json={"content": "@architect 请查看 gate13 公开协作问题"},
+                )
+                assert posted.status == 201
+                inbox_resp = await bot.get("/api/bot/v1/inbox", headers=bot_headers)
+                assert inbox_resp.status == 200
+                pending = (await inbox_resp.json())["pending"]
+                assert len(pending) >= 1
+                item = next(p for p in pending if "gate13 公开协作问题" in p["message"]["content"])
+                assert item["caller"]["is_owner"] is False
+                assert item["audience"]["is_public_group"] is True
+                assert "COLLABORATOR_PUBLIC_ONLY" in item["security_directive"]
+
+                # Alice 创建仅 Alice 与其自己 Bot 所在的私有房间；agent-architect 不在其中
+                alice_priv = await alice.post(
+                    "/api/rooms",
+                    json={"id": "alice-private-g13", "name": "Alice Private", "include_owned_agents": True},
+                )
+                assert alice_priv.status == 201
+                secret_msg = await alice.post(
+                    "/api/rooms/alice-private-g13/messages",
+                    json={"content": "@architect @reviewer ALICE_PRIVATE_G13_SECRET"},
+                )
+                assert secret_msg.status == 201
+
+                # agent-architect 默认 inbox 绝不包含未加入的私有房间消息
+                inbox_after = await (await bot.get("/api/bot/v1/inbox", headers=bot_headers)).json()
+                assert "ALICE_PRIVATE_G13_SECRET" not in json.dumps(inbox_after, ensure_ascii=False)
+                # 显式指定未加入房间调用 inbox / reply / thinking 必须返回 403
+                assert (
+                    await bot.get("/api/bot/v1/inbox?room_id=alice-private-g13", headers=bot_headers)
+                ).status == 403
+                assert (
+                    await bot.post(
+                        "/api/bot/v1/reply",
+                        headers=bot_headers,
+                        json={"room_id": "alice-private-g13", "content": "unauthorized reply"},
+                    )
+                ).status == 403
+                assert (
+                    await bot.post(
+                        "/api/bot/v1/thinking",
+                        headers=bot_headers,
+                        json={"room_id": "alice-private-g13", "doing": "snooping"},
+                    )
+                ).status == 403
+            finally:
+                await owner.close()
+                await alice.close()
+                await bot.close()
+
+    asyncio.run(run())
+
+

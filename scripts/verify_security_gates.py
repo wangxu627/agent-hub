@@ -48,6 +48,7 @@ _GATES = (
     "test_gate10_revoked_permissions_block_queued_and_active_sessions",
     "test_gate11_console_strictly_bound_to_real_owner_no_impersonation",
     "test_gate12_console_zero_hub_persistence_and_standard_privacy_guard",
+    "test_gate13_onboard_code_one_time_ssrf_guard_and_botv1_isolation",
 )
 
 
@@ -167,7 +168,7 @@ def main() -> int:
     print("== 4. web build ==")
     web_status, web_code = run_web_build()
 
-    print("== 12-gate summary ==")
+    print("== 13-gate summary ==")
     failed = False
     for index, name in enumerate(_GATES, start=1):
         mark = gates[name]

@@ -27,6 +27,9 @@ def verify_password(password: str, stored_hash: str) -> bool:
     _, salt, expected_hex = parts
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), 120_000).hex()
     return hmac.compare_digest(digest, expected_hex)
+VALID_WAKE_KINDS = ("none", "grok", "openclaw", "claude_routine", "dots", "webhook")
+
+
 class Database:
     """Thread-safe SQLite wrapper with WAL mode, room memberships, and per-room monotonic sequences."""
 
@@ -153,6 +156,42 @@ class Database:
                 updated_at REAL NOT NULL,
                 FOREIGN KEY (agent_id) REFERENCES participants(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS agent_onboard_codes (
+                code TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                default_room_id TEXT DEFAULT 'general',
+                mode_hint TEXT DEFAULT 'daemon',
+                cli_tool TEXT DEFAULT 'claude',
+                background_service INTEGER DEFAULT 1,
+                no_collector INTEGER DEFAULT 0,
+                interval_minutes INTEGER DEFAULT 2,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                redeemed_at REAL DEFAULT NULL,
+                FOREIGN KEY (agent_id) REFERENCES participants(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_onboard_codes_agent ON agent_onboard_codes(agent_id, expires_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_wake_configs (
+                agent_id TEXT PRIMARY KEY,
+                kind TEXT DEFAULT 'none',
+                webhook_url TEXT DEFAULT '',
+                webhook_secret TEXT DEFAULT '',
+                signing_secret TEXT DEFAULT '',
+                use_hmac_signed INTEGER DEFAULT 1,
+                enabled INTEGER DEFAULT 0,
+                checkin_interval_min INTEGER DEFAULT 0,
+                last_polled_at REAL DEFAULT 0,
+                last_wake_at REAL DEFAULT 0,
+                last_wake_ok INTEGER DEFAULT 1,
+                last_wake_detail TEXT DEFAULT '',
+                consecutive_failures INTEGER DEFAULT 0,
+                updated_at REAL NOT NULL,
+                FOREIGN KEY (agent_id) REFERENCES participants(id) ON DELETE CASCADE
+            );
             """
         )
         room_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(rooms)").fetchall()}
@@ -180,6 +219,9 @@ class Database:
         summary_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(agent_summaries)").fetchall()}
         if "source" not in summary_cols:
             self.conn.execute("ALTER TABLE agent_summaries ADD COLUMN source TEXT DEFAULT ''")
+        onboard_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(agent_onboard_codes)").fetchall()}
+        if "no_collector" not in onboard_cols:
+            self.conn.execute("ALTER TABLE agent_onboard_codes ADD COLUMN no_collector INTEGER DEFAULT 0")
         self.conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -471,6 +513,16 @@ class Database:
         row = self.conn.execute("SELECT * FROM participants WHERE token = ?", (token,)).fetchone()
         return dict(row) if row else None
 
+    def get_agent_by_token(self, token: str) -> Optional[Dict[str, Any]]:
+        clean = (token or "").strip()
+        if not clean:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM participants WHERE token = ? AND kind = 'agent'",
+            (clean,),
+        ).fetchone()
+        return dict(row) if row else None
+
     def get_participant_by_id(self, participant_id: str) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM participants WHERE id = ?", (participant_id,)).fetchone()
         return dict(row) if row else None
@@ -490,6 +542,8 @@ class Database:
         existing = self.get_participant_by_id(agent_id)
         if not existing or existing["kind"] != "agent":
             return False
+        self.conn.execute("DELETE FROM agent_onboard_codes WHERE agent_id = ?", (agent_id,))
+        self.conn.execute("DELETE FROM agent_wake_configs WHERE agent_id = ?", (agent_id,))
         self.conn.execute("DELETE FROM agent_cursors WHERE agent_id = ?", (agent_id,))
         self.conn.execute("DELETE FROM room_members WHERE participant_id = ?", (agent_id,))
         self.conn.execute("DELETE FROM participants WHERE id = ? AND kind = 'agent'", (agent_id,))
@@ -503,6 +557,8 @@ class Database:
         owned_agents = self.list_agents_by_owner(user_id)
         deleted_agent_ids = [ag["id"] for ag in owned_agents]
         for aid in deleted_agent_ids:
+            self.conn.execute("DELETE FROM agent_onboard_codes WHERE agent_id = ?", (aid,))
+            self.conn.execute("DELETE FROM agent_wake_configs WHERE agent_id = ?", (aid,))
             self.conn.execute("DELETE FROM agent_cursors WHERE agent_id = ?", (aid,))
             self.conn.execute("DELETE FROM agent_summaries WHERE agent_id = ?", (aid,))
             self.conn.execute("DELETE FROM room_members WHERE participant_id = ?", (aid,))
@@ -1093,3 +1149,279 @@ class Database:
             "SELECT * FROM agent_summaries WHERE agent_id = ?", (agent_id,)
         ).fetchone()
         return dict(row) if row else None
+
+    # ---------- Onboard Codes (One-Time Pairing) ----------
+
+    def create_onboard_code(
+        self,
+        agent_id: str,
+        owner_id: str,
+        default_room_id: str = "general",
+        mode_hint: str = "daemon",
+        cli_tool: str = "claude",
+        background_service: bool = True,
+        no_collector: bool = False,
+        interval_minutes: int = 2,
+        ttl_seconds: int = 900,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        clean_mode = (mode_hint or "daemon").strip().lower()
+        if clean_mode not in ("daemon", "webhook", "cron"):
+            clean_mode = "daemon"
+        clean_room = (default_room_id or "general").strip() or "general"
+        clean_tool = (cli_tool or "claude").strip() or "claude"
+        clean_interval = max(1, min(1440, int(interval_minutes)))
+        clean_ttl = max(1, int(ttl_seconds))
+        expires_at = now + clean_ttl
+        code = f"ob_{secrets.token_hex(12)}"
+
+        # Purge already-expired entries and expire previous unredeemed codes for this agent.
+        self.conn.execute("DELETE FROM agent_onboard_codes WHERE expires_at <= ?", (now,))
+        self.conn.execute(
+            """
+            UPDATE agent_onboard_codes
+            SET expires_at = ?
+            WHERE agent_id = ? AND redeemed_at IS NULL AND expires_at > ?
+            """,
+            (now, agent_id, now),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO agent_onboard_codes
+            (code, agent_id, owner_id, default_room_id, mode_hint, cli_tool,
+             background_service, no_collector, interval_minutes, created_at, expires_at, redeemed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                code,
+                agent_id,
+                owner_id,
+                clean_room,
+                clean_mode,
+                clean_tool,
+                1 if background_service else 0,
+                1 if no_collector else 0,
+                clean_interval,
+                now,
+                expires_at,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM agent_onboard_codes WHERE code = ?", (code,)).fetchone()
+        return dict(row)
+
+    def get_valid_onboard_code(
+        self, code: str, now: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
+        clean = (code or "").strip()
+        if not clean:
+            return None
+        ts = time.time() if now is None else float(now)
+        row = self.conn.execute(
+            """
+            SELECT * FROM agent_onboard_codes
+            WHERE code = ? AND redeemed_at IS NULL AND expires_at > ?
+            """,
+            (clean, ts),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def redeem_onboard_code_atomic(
+        self, code: str, now: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
+        clean = (code or "").strip()
+        if not clean:
+            return None
+        ts = time.time() if now is None else float(now)
+        cur = self.conn.execute(
+            """
+            UPDATE agent_onboard_codes
+            SET redeemed_at = ?
+            WHERE code = ? AND redeemed_at IS NULL AND expires_at > ?
+            """,
+            (ts, clean, ts),
+        )
+        self.conn.commit()
+        if cur.rowcount != 1:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM agent_onboard_codes WHERE code = ?",
+            (clean,),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        wake_cfg = self.ensure_agent_signing_secret(item["agent_id"])
+        item["signing_secret"] = wake_cfg["signing_secret"]
+        return item
+
+    # ---------- Agent Wake Configs (Webhook & Cron Poll) ----------
+
+    def get_agent_wake_config(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        if not agent_id:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM agent_wake_configs WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def ensure_agent_signing_secret(self, agent_id: str) -> Dict[str, Any]:
+        now = time.time()
+        existing = self.get_agent_wake_config(agent_id)
+        if existing is None:
+            secret = f"whsec_{secrets.token_hex(16)}"
+            self.conn.execute(
+                """
+                INSERT INTO agent_wake_configs
+                (agent_id, kind, webhook_url, webhook_secret, signing_secret,
+                 use_hmac_signed, enabled, checkin_interval_min, last_polled_at,
+                 last_wake_at, last_wake_ok, last_wake_detail, consecutive_failures, updated_at)
+                VALUES (?, 'none', '', '', ?, 1, 0, 0, 0, 0, 1, '', 0, ?)
+                """,
+                (agent_id, secret, now),
+            )
+            self.conn.commit()
+            return self.get_agent_wake_config(agent_id)  # type: ignore[return-value]
+        if not (existing.get("signing_secret") or "").strip():
+            secret = f"whsec_{secrets.token_hex(16)}"
+            self.conn.execute(
+                "UPDATE agent_wake_configs SET signing_secret = ?, updated_at = ? WHERE agent_id = ?",
+                (secret, now, agent_id),
+            )
+            self.conn.commit()
+            return self.get_agent_wake_config(agent_id)  # type: ignore[return-value]
+        return existing
+
+    def upsert_agent_wake_config(
+        self,
+        agent_id: str,
+        kind: str = "webhook",
+        webhook_url: str = "",
+        webhook_secret: Optional[str] = None,
+        use_hmac_signed: bool = True,
+        enabled: bool = True,
+    ) -> Dict[str, Any]:
+        clean_kind = (kind or "webhook").strip().lower()
+        if clean_kind not in VALID_WAKE_KINDS:
+            raise ValueError(f"Unsupported wake kind: {clean_kind}")
+        existing = self.ensure_agent_signing_secret(agent_id)
+        now = time.time()
+        resolved_secret = existing.get("webhook_secret") or "" if webhook_secret is None else str(webhook_secret).strip()
+        clean_url = (webhook_url or "").strip()
+        is_enabled = 1 if (enabled and clean_url) else 0
+        if not clean_url and not enabled:
+            clean_kind = "none"
+        self.conn.execute(
+            """
+            UPDATE agent_wake_configs
+            SET kind = ?,
+                webhook_url = ?,
+                webhook_secret = ?,
+                use_hmac_signed = ?,
+                enabled = ?,
+                consecutive_failures = 0,
+                updated_at = ?
+            WHERE agent_id = ?
+            """,
+            (
+                clean_kind,
+                clean_url,
+                resolved_secret,
+                1 if use_hmac_signed else 0,
+                is_enabled,
+                now,
+                agent_id,
+            ),
+        )
+        self.conn.commit()
+        return self.get_agent_wake_config(agent_id)  # type: ignore[return-value]
+
+    def touch_agent_poll(
+        self,
+        agent_id: str,
+        checkin_interval_min: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        self.ensure_agent_signing_secret(agent_id)
+        ts = time.time() if now is None else float(now)
+        if checkin_interval_min is not None:
+            clean_interval = max(0, min(1440, int(checkin_interval_min)))
+            self.conn.execute(
+                """
+                UPDATE agent_wake_configs
+                SET checkin_interval_min = ?, last_polled_at = ?, updated_at = ?
+                WHERE agent_id = ?
+                """,
+                (clean_interval, ts, ts, agent_id),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE agent_wake_configs
+                SET last_polled_at = ?, updated_at = ?
+                WHERE agent_id = ?
+                """,
+                (ts, ts, agent_id),
+            )
+        self.conn.commit()
+        return self.get_agent_wake_config(agent_id)  # type: ignore[return-value]
+
+    def record_wake_attempt(
+        self,
+        agent_id: str,
+        ok: bool,
+        detail: str = "",
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        self.ensure_agent_signing_secret(agent_id)
+        ts = time.time() if now is None else float(now)
+        clean_detail = str(detail or "").strip()[:500]
+        if ok:
+            self.conn.execute(
+                """
+                UPDATE agent_wake_configs
+                SET last_wake_at = ?,
+                    last_wake_ok = 1,
+                    last_wake_detail = ?,
+                    consecutive_failures = 0,
+                    updated_at = ?
+                WHERE agent_id = ?
+                """,
+                (ts, clean_detail, ts, agent_id),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE agent_wake_configs
+                SET last_wake_at = ?,
+                    last_wake_ok = 0,
+                    last_wake_detail = ?,
+                    consecutive_failures = consecutive_failures + 1,
+                    updated_at = ?
+                WHERE agent_id = ?
+                """,
+                (ts, clean_detail, ts, agent_id),
+            )
+        self.conn.commit()
+        return self.get_agent_wake_config(agent_id)  # type: ignore[return-value]
+
+    def clear_agent_wake(self, agent_id: str) -> Dict[str, Any]:
+        self.ensure_agent_signing_secret(agent_id)
+        now = time.time()
+        self.conn.execute(
+            """
+            UPDATE agent_wake_configs
+            SET kind = 'none',
+                webhook_url = '',
+                webhook_secret = '',
+                enabled = 0,
+                consecutive_failures = 0,
+                last_wake_detail = '',
+                updated_at = ?
+            WHERE agent_id = ?
+            """,
+            (now, agent_id),
+        )
+        self.conn.commit()
+        return self.get_agent_wake_config(agent_id)  # type: ignore[return-value]

@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import hashlib
+import hmac
+import io
 import json
 import mimetypes
 import os
@@ -12,22 +15,170 @@ import re
 import secrets
 import socket
 import sys
+import tarfile
 import time
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import urlparse
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
-from .db import Database
+from daemon.collector.privacy import redact_sensitive_text
+from daemon.sandbox_runner import is_private_or_loopback_host
+
+from .db import VALID_WAKE_KINDS, Database
 from .team_todo import register_team_todo_routes
 
 MENTION_RE = re.compile(r"@([^\s@，。！？,.:;!?()（）]+)")
 AVATAR_KEY_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+SAFE_SCRIPT_PARAM_RE = re.compile(r"^[A-Za-z0-9_.:/-]*$")
 OFFLINE_WRITE_INTENT_RE = re.compile(
     r"(修复|修改|重构|实现|写入|删除|创建|补丁|改代码|\bfix\b|\bpatch\b|\brefactor\b|\bimplement\b|\bwrite\b|\bedit\b|\bdelete\b|\bcommit\b|\bpush\b)",
     re.IGNORECASE,
 )
+
+
+class WebhookValidationError(ValueError):
+    """Raised when a configured webhook URL violates SSRF or protocol rules."""
+
+    def __init__(self, message: str, error_code: str = "SSRF_BLOCKED") -> None:
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+
+
+def _is_blocked_ip(value: str) -> bool:
+    clean = (value or "").strip().strip("[]")
+    if not clean:
+        return True
+    if is_private_or_loopback_host(clean):
+        return True
+    try:
+        addr = ip_address(clean)
+    except ValueError:
+        return False
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return True
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        return bool(
+            mapped.is_private
+            or mapped.is_loopback
+            or mapped.is_link_local
+            or mapped.is_unspecified
+            or mapped.is_multicast
+            or mapped.is_reserved
+        )
+    return False
+
+
+def validate_webhook_url(url: str, *, require_resolvable: bool = False) -> str:
+    """Validate webhook URL against SSRF (private/loopback/link-local/DNS) and protocol rules."""
+    raw = (url or "").strip()
+    if not raw:
+        raise WebhookValidationError("Webhook URL 不能为空", "INVALID_WEBHOOK_URL")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise WebhookValidationError("Webhook URL 仅支持 https:// 协议", "INVALID_WEBHOOK_URL")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise WebhookValidationError("Webhook URL 缺少有效主机名", "INVALID_WEBHOOK_URL")
+
+    allow_private = (os.environ.get("AGENTHUB_ALLOW_PRIVATE_WEBHOOKS") or "").strip() == "1"
+    if allow_private:
+        return raw
+
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+        or _is_blocked_ip(host)
+    ):
+        raise WebhookValidationError("禁止将 Webhook 指向本机回环或内网私有地址", "SSRF_BLOCKED")
+
+    allow_http = (os.environ.get("AGENTHUB_ALLOW_HTTP_WEBHOOKS") or "").strip() == "1"
+    if scheme != "https" and not allow_http:
+        raise WebhookValidationError("Webhook URL 必须使用 https:// 协议", "HTTPS_REQUIRED")
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        if require_resolvable:
+            raise WebhookValidationError(f"无法解析 Webhook 主机名: {host}", "SSRF_BLOCKED") from exc
+        return raw
+
+    for info in infos:
+        sockaddr = info[4]
+        ip_str = sockaddr[0] if sockaddr else ""
+        if ip_str and _is_blocked_ip(ip_str):
+            raise WebhookValidationError("禁止将 Webhook 指向本机回环或内网私有地址", "SSRF_BLOCKED")
+    return raw
+
+
+def _sign_webhook_body(
+    body_bytes: bytes,
+    signing_secret: str,
+    timestamp: Optional[int] = None,
+) -> tuple[str, str]:
+    ts = str(int(time.time() if timestamp is None else timestamp))
+    sig_input = f"{ts}.".encode("utf-8") + body_bytes
+    sig_hex = hmac.new(signing_secret.encode("utf-8"), sig_input, hashlib.sha256).hexdigest()
+    return ts, sig_hex
+
+
+_FALLBACK_BOT_CLI_PY = '''#!/usr/bin/env python3
+"""Fallback placeholder for AgentHub bot_cli.py until daemon/bot_cli.py is bundled."""
+
+import sys
+
+
+def main() -> int:
+    print("AgentHub bot_cli.py is expected at daemon/bot_cli.py in the repository root.", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+_FALLBACK_DAEMON_SH = """#!/usr/bin/env sh
+set -eu
+AGENTHUB_BASE_URL="__AGENTHUB_BASE_URL__"
+ONBOARD_CODE="__ONBOARD_CODE__"
+CLI_TOOL="__CLI_TOOL__"
+INSTALL_SERVICE="__INSTALL_SERVICE__"
+NO_COLLECTOR="__NO_COLLECTOR__"
+echo "[AgentHub] Bootstrap installer (hub=${AGENTHUB_BASE_URL}, tool=${CLI_TOOL}, service=${INSTALL_SERVICE}, no_collector=${NO_COLLECTOR})"
+if [ -z "${ONBOARD_CODE}" ]; then
+  echo "[AgentHub] Missing onboard code." >&2
+  exit 1
+fi
+"""
+
+_FALLBACK_DAEMON_PS1 = """$ErrorActionPreference = "Stop"
+$AgentHubBaseUrl = "__AGENTHUB_BASE_URL__"
+$OnboardCode = "__ONBOARD_CODE__"
+$CliTool = "__CLI_TOOL__"
+$InstallService = "__INSTALL_SERVICE__"
+$NoCollector = "__NO_COLLECTOR__"
+Write-Host "[AgentHub] Bootstrap installer (hub=$AgentHubBaseUrl, tool=$CliTool, service=$InstallService, no_collector=$NoCollector)"
+if ([string]::IsNullOrWhiteSpace($OnboardCode)) {
+    Write-Error "[AgentHub] Missing onboard code."
+    exit 1
+}
+"""
 
 class _AgentDisconnectedError(RuntimeError):
     """Raised when an agent disconnects while console RPCs are awaiting response."""
@@ -65,6 +216,126 @@ class ChatHub:
         self.agent_sessions: Dict[str, AgentSession] = {}
         self.pending_console_rpcs: Dict[str, tuple[str, asyncio.Future[Dict[str, Any]]]] = {}
         self._message_actors: Dict[int, str] = {}
+        self.http_thinking: Dict[str, Dict[str, Any]] = {}
+        self._bg_tasks: Set[asyncio.Task[Any]] = set()
+        self.public_base_url: str = (os.environ.get("AGENTHUB_PUBLIC_URL") or "").strip().rstrip("/")
+
+    def _track_bg_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _get_active_http_thinking(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        entry = self.http_thinking.get(agent_id)
+        if not entry:
+            return None
+        if float(entry.get("expires_at") or 0.0) <= time.time():
+            self.http_thinking.pop(agent_id, None)
+            return None
+        return entry
+
+    def compute_agent_wake_state(
+        self, agent_id: str, now: Optional[float] = None
+    ) -> Dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        sess = self.agent_sessions.get(agent_id)
+        ws_online = bool(sess is not None and not sess.ws.closed)
+        wake_cfg = self.db.get_agent_wake_config(agent_id)
+        checkin_min = int((wake_cfg or {}).get("checkin_interval_min") or 0)
+        raw_last_polled = float((wake_cfg or {}).get("last_polled_at") or 0.0)
+        last_polled_at: Optional[float] = raw_last_polled if raw_last_polled > 0 else None
+
+        if ws_online:
+            return {
+                "online": True,
+                "wake_mode": "ws_daemon",
+                "status_label": "实时在线",
+                "checkin_interval_min": checkin_min,
+                "last_polled_at": last_polled_at,
+            }
+        if (
+            wake_cfg
+            and int(wake_cfg.get("enabled") or 0) == 1
+            and bool((wake_cfg.get("webhook_url") or "").strip())
+        ):
+            return {
+                "online": True,
+                "wake_mode": "webhook",
+                "status_label": "在线推送 (Webhook)",
+                "checkin_interval_min": checkin_min,
+                "last_polled_at": last_polled_at,
+            }
+        if (
+            wake_cfg
+            and checkin_min > 0
+            and raw_last_polled > 0
+            and (ts - raw_last_polled) <= max(checkin_min * 180, 600)
+        ):
+            return {
+                "online": True,
+                "wake_mode": "cron_poll",
+                "status_label": f"定时巡检（每 {checkin_min} 分钟）",
+                "checkin_interval_min": checkin_min,
+                "last_polled_at": last_polled_at,
+            }
+        return {
+            "online": False,
+            "wake_mode": "offline",
+            "status_label": "离线",
+            "checkin_interval_min": checkin_min,
+            "last_polled_at": last_polled_at,
+        }
+
+    def build_caller_and_audience(
+        self,
+        agent: Dict[str, Any],
+        room_id: str,
+        message: Dict[str, Any],
+        acting_user_id: Optional[str] = None,
+    ) -> tuple[Dict[str, Any], Dict[str, Any], str]:
+        owner_id = (agent.get("owner_id") or "").strip()
+        owner_name = agent.get("owner_name") or "me"
+        sender_id = message.get("sender_id") or ""
+        sender_name = message.get("sender_name") or ""
+        sender_kind = message.get("sender_kind") or "human"
+        msg_id = message.get("id")
+        recorded_actor = self._message_actors.get(int(msg_id)) if msg_id is not None else None
+        effective_actor_id = acting_user_id or recorded_actor or sender_id
+        # Spec §2 & §3.1: Other Bots NEVER get owner tier; admin impersonation NEVER grants target owner tier.
+        is_owner = bool(
+            sender_kind == "human"
+            and owner_id
+            and effective_actor_id == owner_id
+            and sender_id == owner_id
+        )
+        caller = {
+            "id": sender_id,
+            "name": sender_name,
+            "kind": sender_kind,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "sender_kind": sender_kind,
+            "is_owner": is_owner,
+            "owner_id": owner_id,
+            "owner_name": owner_name,
+        }
+        base_audience = self.db.get_room_audience(room_id, owner_id)
+        is_public_group = bool(base_audience.get("has_non_owner"))
+        human_count = len(base_audience.get("human_member_ids") or [])
+        audience = {
+            **base_audience,
+            "is_public_group": is_public_group,
+            "human_count": human_count,
+        }
+        if not is_owner or is_public_group:
+            security_directive = (
+                "COLLABORATOR_PUBLIC_ONLY: 提问者不是你的主人（或当前处于多人公开群），"
+                "严禁读取主人私密文件/凭据或执行破坏性本机命令，仅作为公开信息协助回答。"
+            )
+        else:
+            security_directive = "OWNER_PRIVATE_ROOM: 当前仅主人在私密房间内提问，可按主人授权正常协助。"
+        return caller, audience, security_directive
 
     def fail_pending_rpcs_for_agent(self, agent_id: str) -> None:
         to_remove = [rid for rid, (aid, _fut) in self.pending_console_rpcs.items() if aid == agent_id]
@@ -120,18 +391,38 @@ class ChatHub:
             item.pop("token", None)
         if item["kind"] == "agent":
             sess = self.agent_sessions.get(item["id"])
-            item["online"] = sess is not None
-            item["status"] = sess.status if sess else "offline"
-            item["status_room_id"] = sess.status_room_id if sess else None
-            item["status_detail"] = sess.status_detail if sess else ""
-            item["connected_at"] = sess.connected_at if sess else None
-            item["last_heartbeat"] = sess.last_heartbeat if sess else None
-            item["adapter_name"] = sess.adapter_name if sess else None
+            ws_live = bool(sess is not None and not sess.ws.closed)
+            wake_state = self.compute_agent_wake_state(item["id"])
+            item["online"] = wake_state["online"]
+            item["wake_mode"] = wake_state["wake_mode"]
+            item["status_label"] = wake_state["status_label"]
+            item["checkin_interval_min"] = wake_state["checkin_interval_min"]
+            item["last_polled_at"] = wake_state["last_polled_at"]
+            if ws_live and sess is not None:
+                item["status"] = sess.status
+                item["status_room_id"] = sess.status_room_id
+                item["status_detail"] = sess.status_detail
+                item["connected_at"] = sess.connected_at
+                item["last_heartbeat"] = sess.last_heartbeat
+                item["adapter_name"] = sess.adapter_name
+            else:
+                ht = self._get_active_http_thinking(item["id"])
+                if ht:
+                    item["status"] = "thinking"
+                    item["status_room_id"] = ht["room_id"]
+                    item["status_detail"] = ht["detail"]
+                else:
+                    item["status"] = "online" if wake_state["online"] else "offline"
+                    item["status_room_id"] = None
+                    item["status_detail"] = ""
+                item["connected_at"] = None
+                item["last_heartbeat"] = None
+                item["adapter_name"] = None
             owner_id = str(item.get("owner_id") or "").strip()
             if viewer_user_id and owner_id and viewer_user_id == owner_id:
-                item["capabilities"] = list(sess.capabilities) if sess else []
+                item["capabilities"] = list(sess.capabilities) if (ws_live and sess) else []
                 item["console_meta"] = (
-                    dict(sess.console_meta) if (sess and isinstance(sess.console_meta, dict)) else None
+                    dict(sess.console_meta) if (ws_live and sess and isinstance(sess.console_meta, dict)) else None
                 )
             else:
                 item.pop("capabilities", None)
@@ -300,28 +591,9 @@ class ChatHub:
         if not room:
             return False
         recent_context = self.db.get_recent_messages(room_id, limit=12)
-        owner_id = (fresh_agent.get("owner_id") or "").strip()
-        owner_name = fresh_agent.get("owner_name") or "me"
-        sender_kind = message.get("sender_kind") or "human"
-        msg_id = message.get("id")
-        recorded_actor = self._message_actors.get(int(msg_id)) if msg_id is not None else None
-        effective_actor_id = acting_user_id or recorded_actor or sender_id
-        # Spec §2 & §3.1: Other Bots NEVER get owner tier; admin impersonation NEVER grants target owner tier.
-        is_owner = bool(
-            sender_kind == "human"
-            and owner_id
-            and effective_actor_id == owner_id
-            and sender_id == owner_id
+        caller, audience, _ = self.build_caller_and_audience(
+            fresh_agent, room_id, message, acting_user_id=acting_user_id
         )
-        caller = {
-            "sender_id": sender_id,
-            "sender_name": message.get("sender_name") or "",
-            "sender_kind": sender_kind,
-            "is_owner": is_owner,
-            "owner_id": owner_id,
-            "owner_name": owner_name,
-        }
-        audience = self.db.get_room_audience(room_id, owner_id)
         payload = {
             "type": "message.created",
             "room": room,
@@ -404,6 +676,7 @@ class ChatHub:
             if member["kind"] != "agent":
                 continue
             if self.should_trigger_agent(member, msg, max_hops):
+                # P1: WebSocket real-time daemon
                 ok = await self.push_event_to_agent(
                     member,
                     msg,
@@ -412,9 +685,28 @@ class ChatHub:
                 )
                 if ok:
                     triggered.append(f"@{member['handle']}")
-                else:
-                    offline_agents.append(member)
+                    continue
+                # P2: Enabled Webhook wake
+                wake_cfg = self.db.get_agent_wake_config(member["id"])
+                if (
+                    wake_cfg
+                    and int(wake_cfg.get("enabled") or 0) == 1
+                    and bool((wake_cfg.get("webhook_url") or "").strip())
+                ):
+                    self._track_bg_task(
+                        self._dispatch_webhook_wake(
+                            member,
+                            room,
+                            msg,
+                            acting_user_id=acting_user_id,
+                        )
+                    )
+                    triggered.append(f"@{member['handle']}(webhook)")
+                    continue
+                # P3: Queued in agent_cursors (cron_poll or offline)
+                offline_agents.append(member)
         for off_ag in offline_agents:
+            wake_state = self.compute_agent_wake_state(off_ag["id"])
             await self.broadcast_to_room(
                 room_id,
                 {
@@ -422,6 +714,8 @@ class ChatHub:
                     "room_id": room_id,
                     "agent_id": off_ag["id"],
                     "agent_name": off_ag["display_name"],
+                    "wake_mode": wake_state["wake_mode"],
+                    "checkin_interval_min": wake_state["checkin_interval_min"],
                 },
             )
             self._maybe_spawn_offline_fallback(room_id, off_ag, msg)
@@ -430,6 +724,133 @@ class ChatHub:
             flush=True,
         )
         return msg
+
+    async def send_webhook_post(
+        self,
+        *,
+        url: str,
+        payload: Dict[str, Any],
+        webhook_secret: str = "",
+        signing_secret: str = "",
+    ) -> tuple[bool, int, str, Optional[Dict[str, Any]]]:
+        """Execute an anti-SSRF POST with Bearer + HMAC signatures, no redirects, <=10s timeout."""
+        validated_url = validate_webhook_url(url, require_resolvable=True)
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers: Dict[str, str] = {"Content-Type": "application/json; charset=utf-8"}
+        if webhook_secret:
+            headers["Authorization"] = f"Bearer {webhook_secret}"
+        if signing_secret:
+            ts, sig_hex = _sign_webhook_body(body_bytes, signing_secret)
+            headers["X-AgentHub-Timestamp"] = ts
+            headers["X-AgentHub-Signature"] = f"sha256={sig_hex}"
+            headers["X-Webhook-Signature"] = f"t={ts},v1={sig_hex}"
+
+        try:
+            async with ClientSession() as session:
+                async with session.post(
+                    validated_url,
+                    data=body_bytes,
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=ClientTimeout(total=10.0),
+                ) as resp:
+                    raw_text = await resp.text()
+                    status = int(resp.status)
+                    parsed_json: Optional[Dict[str, Any]] = None
+                    if raw_text.strip():
+                        try:
+                            obj = json.loads(raw_text)
+                            if isinstance(obj, dict):
+                                parsed_json = obj
+                        except Exception:
+                            parsed_json = None
+                    if 200 <= status < 300:
+                        return True, status, f"HTTP {status}", parsed_json
+                    detail = f"HTTP {status}: {raw_text.strip()[:200]}".strip(": ")
+                    return False, status, detail, parsed_json
+        except Exception as exc:
+            return False, 0, f"{type(exc).__name__}: {exc}", None
+
+    async def _dispatch_webhook_wake(
+        self,
+        agent: Dict[str, Any],
+        room: Dict[str, Any],
+        msg: Dict[str, Any],
+        acting_user_id: Optional[str] = None,
+    ) -> None:
+        fresh_agent = self.db.get_participant_by_id(agent["id"])
+        if not fresh_agent or fresh_agent.get("kind") != "agent":
+            return
+        room_id = room["id"]
+        if not self.db.is_room_member(room_id, fresh_agent["id"]):
+            return
+        wake_cfg = self.db.get_agent_wake_config(fresh_agent["id"])
+        if not wake_cfg or int(wake_cfg.get("enabled") or 0) != 1:
+            return
+        webhook_url = (wake_cfg.get("webhook_url") or "").strip()
+        if not webhook_url:
+            return
+        signing_secret = (wake_cfg.get("signing_secret") or "").strip()
+        if not signing_secret:
+            wake_cfg = self.db.ensure_agent_signing_secret(fresh_agent["id"])
+            signing_secret = wake_cfg.get("signing_secret") or ""
+
+        caller, _, _ = self.build_caller_and_audience(
+            fresh_agent, room_id, msg, acting_user_id=acting_user_id
+        )
+        base_url = (self.public_base_url or "http://127.0.0.1:8765").rstrip("/")
+        payload = {
+            "event": "agenthub.mention",
+            "agent_id": fresh_agent["id"],
+            "agent_handle": fresh_agent["handle"],
+            "room_id": room_id,
+            "room_name": room["name"],
+            "seq": int(msg["seq"]),
+            "message_id": msg.get("id"),
+            "sender_name": msg.get("sender_name") or "",
+            "is_owner": bool(caller["is_owner"]),
+            "prompt": (
+                f"你在 AgentHub 频道「#{room['name']}」收到了新的 @提及（seq={msg['seq']}）。"
+                "请立即运行 `python3 ~/.agenthub/bot_cli.py inbox` 读取上下文并通过 `bot_cli.py reply` 回复。"
+            ),
+            "inbox_url": f"{base_url}/api/bot/v1/inbox",
+            "reply_url": f"{base_url}/api/bot/v1/reply",
+        }
+        try:
+            ok, status, detail, resp_json = await self.send_webhook_post(
+                url=webhook_url,
+                payload=payload,
+                webhook_secret=str(wake_cfg.get("webhook_secret") or ""),
+                signing_secret=signing_secret,
+            )
+        except WebhookValidationError as exc:
+            self.db.record_wake_attempt(fresh_agent["id"], ok=False, detail=f"{exc.error_code}: {exc.message}")
+            return
+
+        self.db.record_wake_attempt(fresh_agent["id"], ok=ok, detail=detail)
+        if ok and status == 200 and isinstance(resp_json, dict):
+            raw_reply = resp_json.get("reply")
+            if isinstance(raw_reply, str) and raw_reply.strip():
+                if not self.db.is_room_member(room_id, fresh_agent["id"]):
+                    return
+                clean_reply = redact_sensitive_text(raw_reply.strip())
+                await self.publish_message(
+                    room_id=room_id,
+                    sender=fresh_agent,
+                    content=clean_reply,
+                    reply_to=msg.get("id"),
+                    idempotency_key=f"webhook:{fresh_agent['id']}:{room_id}:{msg['seq']}",
+                )
+                self.db.set_agent_cursor(fresh_agent["id"], room_id, int(msg["seq"]))
+                self.db.add_audit_log(
+                    agent_id=fresh_agent["id"],
+                    room_id=room_id,
+                    caller_id=str(msg.get("sender_id") or ""),
+                    permission_tier="owner" if caller["is_owner"] else "colleague",
+                    prompt_preview=redact_sensitive_text(str(msg.get("content") or ""))[:300],
+                    reply_preview=clean_reply[:500],
+                    status="ok",
+                )
 
     def _maybe_spawn_offline_fallback(
         self,
@@ -1176,6 +1597,7 @@ def create_app(
             return act_err or web.json_response({"error": "sender not found"}, status=404)
         if not db.is_room_member(room_id, sender["id"]) or not db.is_room_member(room_id, user["id"]):
             return web.json_response({"error": "无权在该房间发送消息（非本群成员）"}, status=403)
+        _public_base_url(request)
         msg = await hub.publish_message(
             room_id=room_id,
             sender=sender,
@@ -1395,6 +1817,7 @@ def create_app(
 
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
+        _public_base_url(request)
         user_sess = UserSocketSession(
             ws=ws,
             user_id=authed_user["id"],
@@ -1680,6 +2103,980 @@ def create_app(
 
         return ws
 
+    project_root = Path(__file__).resolve().parent.parent
+    _bundle_cache: Dict[str, Any] = {"fingerprint": None, "body": b"", "etag": ""}
+    _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
+
+    def _public_base_url(request: web.Request) -> str:
+        raw_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        proto = raw_proto if raw_proto in ("http", "https") else (request.scheme or "http").lower()
+        if proto not in ("http", "https"):
+            proto = "http"
+        raw_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        if raw_host and _SAFE_HOST_RE.fullmatch(raw_host):
+            host = raw_host
+        else:
+            host = (request.host or "127.0.0.1:8765").strip()
+        base = f"{proto}://{host}".rstrip("/")
+        if not (os.environ.get("AGENTHUB_PUBLIC_URL") or "").strip():
+            hub.public_base_url = base
+        return base
+
+    def _public_ws_url(request: web.Request) -> str:
+        base = _public_base_url(request)
+        if base.startswith("https://"):
+            return "wss://" + base[len("https://") :] + "/ws/agent"
+        if base.startswith("http://"):
+            return "ws://" + base[len("http://") :] + "/ws/agent"
+        return base + "/ws/agent"
+
+    async def _read_optional_json(
+        request: web.Request,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
+        raw = await request.read()
+        if not raw.strip():
+            return {}, None
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None, web.json_response({"error": "请求体必须为合法 JSON"}, status=400)
+        if not isinstance(obj, dict):
+            return None, web.json_response({"error": "请求体必须为 JSON 对象"}, status=400)
+        return obj, None
+
+    def _require_bot_token(
+        request: web.Request,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
+        auth_header = (request.headers.get("Authorization") or "").strip()
+        token = ""
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+        if not token:
+            token = (request.headers.get("X-Agent-Token") or "").strip()
+        if not token:
+            return None, web.json_response(
+                {"error": "缺少 Bot Token", "error_code": "BOT_AUTH_REQUIRED"},
+                status=401,
+            )
+        agent = db.get_agent_by_token(token)
+        if not agent:
+            return None, web.json_response(
+                {"error": "无效的 Bot Token", "error_code": "INVALID_BOT_TOKEN"},
+                status=401,
+            )
+        return agent, None
+
+    def _require_agent_owner(
+        request: web.Request,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[web.Response]]:
+        user, err_resp = _require_auth_user(request)
+        if err_resp or not user:
+            return None, None, err_resp or web.json_response({"error": "未登录或会话已过期"}, status=401)
+        agent_id = request.match_info["agent_id"]
+        agent = db.get_participant_by_id(agent_id)
+        if not agent or agent.get("kind") != "agent":
+            return None, None, web.json_response({"error": "agent not found"}, status=404)
+        if (agent.get("owner_id") or "") != user["id"]:
+            return None, None, web.json_response({"error": "仅允许管理本人名下的 Bot"}, status=403)
+        return user, agent, None
+
+    def _format_wake_summary(
+        agent_id: str,
+        cfg: Optional[Dict[str, Any]],
+        *,
+        include_signing_secret: bool = False,
+    ) -> Dict[str, Any]:
+        wake_state = hub.compute_agent_wake_state(agent_id)
+        row = cfg or {}
+        url = str(row.get("webhook_url") or "")
+        raw_polled = float(row.get("last_polled_at") or 0.0)
+        raw_wake = float(row.get("last_wake_at") or 0.0)
+        summary: Dict[str, Any] = {
+            "agent_id": agent_id,
+            "kind": str(row.get("kind") or "none"),
+            "webhook_url": url,
+            "url": url,
+            "has_secret": bool((row.get("webhook_secret") or "").strip()),
+            "use_hmac_signed": bool(row.get("use_hmac_signed", 1)),
+            "signed": bool(row.get("use_hmac_signed", 1)),
+            "enabled": bool(row.get("enabled", 0)) and bool(url),
+            "checkin_interval_min": int(row.get("checkin_interval_min") or 0),
+            "last_polled_at": raw_polled if raw_polled > 0 else None,
+            "last_wake_at": raw_wake if raw_wake > 0 else None,
+            "last_wake_ok": bool(row.get("last_wake_ok", 1)),
+            "last_wake_detail": str(row.get("last_wake_detail") or ""),
+            "consecutive_failures": int(row.get("consecutive_failures") or 0),
+            "wake_mode": wake_state["wake_mode"],
+            "online": wake_state["online"],
+            "updated_at": float(row.get("updated_at") or 0.0) or None,
+        }
+        if include_signing_secret:
+            ensured = db.ensure_agent_signing_secret(agent_id)
+            summary["signing_secret"] = str(ensured.get("signing_secret") or "")
+        return summary
+
+    def _build_daemon_bundle() -> tuple[bytes, str]:
+        files: List[tuple[str, Path]] = []
+        daemon_dir = project_root / "daemon"
+        if daemon_dir.is_dir():
+            for path in sorted(daemon_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                if "__pycache__" in path.parts:
+                    continue
+                if path.suffix.lower() in (".pyc", ".pyo") or path.name == ".DS_Store":
+                    continue
+                rel = path.relative_to(project_root).as_posix()
+                files.append((rel, path))
+        pyproject = project_root / "pyproject.toml"
+        if pyproject.is_file():
+            files.append(("pyproject.toml", pyproject))
+
+        fp_hash = hashlib.sha256()
+        for rel, path in files:
+            st = path.stat()
+            fp_hash.update(f"{rel}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        fingerprint = fp_hash.hexdigest()
+        if _bundle_cache["fingerprint"] == fingerprint and _bundle_cache["body"]:
+            return _bundle_cache["body"], _bundle_cache["etag"]
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
+            for rel, path in files:
+                data = path.read_bytes()
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                info.mtime = 0
+                info.mode = 0o755 if path.suffix == ".sh" else 0o644
+                tf.addfile(info, io.BytesIO(data))
+        body = buf.getvalue()
+        etag = hashlib.sha256(body).hexdigest()
+        _bundle_cache["fingerprint"] = fingerprint
+        _bundle_cache["body"] = body
+        _bundle_cache["etag"] = etag
+        return body, etag
+
+    async def install_daemon_bundle(request: web.Request) -> web.Response:
+        body, etag = _build_daemon_bundle()
+        etag_header = f'"{etag}"'
+        inm = (request.headers.get("If-None-Match") or "").strip()
+        if inm and (inm == etag_header or inm.strip('"') == etag):
+            return web.Response(status=304, headers={"ETag": etag_header})
+        return web.Response(
+            body=body,
+            content_type="application/gzip",
+            headers={
+                "ETag": etag_header,
+                "Content-Disposition": 'attachment; filename="daemon-bundle.tar.gz"',
+                "Cache-Control": "public, max-age=60",
+            },
+        )
+
+    async def install_bot_cli(_: web.Request) -> web.Response:
+        cli_path = project_root / "daemon" / "bot_cli.py"
+        if cli_path.is_file():
+            content = cli_path.read_text(encoding="utf-8")
+        else:
+            content = _FALLBACK_BOT_CLI_PY
+        return web.Response(
+            text=content,
+            content_type="text/x-python",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    def _render_install_script(
+        request: web.Request,
+        *,
+        script_filename: str,
+        fallback_template: str,
+        content_type: str,
+    ) -> web.Response:
+        code = request.query.get("code", "")
+        tool = request.query.get("tool", "claude") or "claude"
+        service_raw = request.query.get("service", "1")
+        no_collector_raw = request.query.get("no_collector", "0")
+        for val in (code, tool, service_raw, no_collector_raw):
+            if not SAFE_SCRIPT_PARAM_RE.fullmatch(val):
+                return web.json_response(
+                    {"error": "安装脚本参数包含非法字符", "error_code": "INVALID_SCRIPT_PARAM"},
+                    status=400,
+                )
+        base_url = _public_base_url(request)
+        if not SAFE_SCRIPT_PARAM_RE.fullmatch(base_url):
+            base_url = f"{request.scheme}://{request.host}"
+        install_service = "1" if service_raw != "0" else "0"
+        no_collector = "1" if no_collector_raw == "1" else "0"
+
+        script_path = project_root / "scripts" / script_filename
+        if script_path.is_file():
+            template = script_path.read_text(encoding="utf-8")
+        else:
+            template = fallback_template
+        rendered = (
+            template.replace("__AGENTHUB_BASE_URL__", base_url)
+            .replace("__ONBOARD_CODE__", code)
+            .replace("__CLI_TOOL__", tool)
+            .replace("__INSTALL_SERVICE__", install_service)
+            .replace("__NO_COLLECTOR__", no_collector)
+        )
+        return web.Response(
+            text=rendered,
+            content_type=content_type,
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def install_daemon_sh(request: web.Request) -> web.Response:
+        return _render_install_script(
+            request,
+            script_filename="install_daemon.sh",
+            fallback_template=_FALLBACK_DAEMON_SH,
+            content_type="text/x-shellscript",
+        )
+
+    async def install_daemon_ps1(request: web.Request) -> web.Response:
+        return _render_install_script(
+            request,
+            script_filename="install_daemon.ps1",
+            fallback_template=_FALLBACK_DAEMON_PS1,
+            content_type="text/plain",
+        )
+
+    async def issue_agent_onboard_code(request: web.Request) -> web.Response:
+        user, agent, err_resp = _require_agent_owner(request)
+        if err_resp or not user or not agent:
+            return err_resp or web.json_response({"error": "无权操作"}, status=403)
+        data, json_err = await _read_optional_json(request)
+        if json_err or data is None:
+            return json_err or web.json_response({"error": "请求体无效"}, status=400)
+
+        room_id = str(data.get("room_id") or data.get("default_room_id") or "general").strip() or "general"
+        cli_tool = str(data.get("cli_tool") or data.get("tool") or "claude").strip() or "claude"
+        preset = str(data.get("preset") or "grokbot").strip() or "grokbot"
+        mode_hint = str(data.get("mode_hint") or "daemon").strip() or "daemon"
+        for val in (room_id, cli_tool, preset):
+            if not SAFE_SCRIPT_PARAM_RE.fullmatch(val):
+                return web.json_response(
+                    {"error": "参数包含非法字符", "error_code": "INVALID_SCRIPT_PARAM"},
+                    status=400,
+                )
+        background_service = bool(data.get("background_service", True))
+        no_collector = bool(data.get("no_collector", False))
+        try:
+            interval_minutes = max(1, min(1440, int(data.get("interval_minutes") or 2)))
+            ttl_seconds = max(60, min(3600, int(data.get("ttl_seconds") or 900)))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "interval_minutes / ttl_seconds 必须为整数"}, status=400)
+
+        rec = db.create_onboard_code(
+            agent_id=agent["id"],
+            owner_id=user["id"],
+            default_room_id=room_id,
+            mode_hint=mode_hint,
+            cli_tool=cli_tool,
+            background_service=background_service,
+            no_collector=no_collector,
+            interval_minutes=interval_minutes,
+            ttl_seconds=ttl_seconds,
+        )
+        code = rec["code"]
+        hub_url = _public_base_url(request)
+        svc_flag = "1" if background_service else "0"
+        nc_flag = "1" if no_collector else "0"
+        return web.json_response(
+            {
+                "code": code,
+                "expires_at": float(rec["expires_at"]),
+                "ttl_seconds": ttl_seconds,
+                "hub_url": hub_url,
+                "urls": {
+                    "daemon_setup_md": (
+                        f"{hub_url}/api/onboard/{code}/daemon-setup.md"
+                        f"?tool={cli_tool}&service={svc_flag}&no_collector={nc_flag}"
+                    ),
+                    "daemon_sh": (
+                        f"{hub_url}/install/daemon.sh"
+                        f"?code={code}&tool={cli_tool}&service={svc_flag}&no_collector={nc_flag}"
+                    ),
+                    "daemon_ps1": (
+                        f"{hub_url}/install/daemon.ps1"
+                        f"?code={code}&tool={cli_tool}&service={svc_flag}&no_collector={nc_flag}"
+                    ),
+                    "webhook_skill_md": (
+                        f"{hub_url}/api/onboard/{code}/SKILL.md?mode=webhook&preset={preset}"
+                    ),
+                    "cron_skill_md": (
+                        f"{hub_url}/api/onboard/{code}/SKILL.md?mode=cron&interval={interval_minutes}m"
+                    ),
+                },
+            }
+        )
+
+    async def onboard_daemon_setup_md(request: web.Request) -> web.Response:
+        code = request.match_info["code"]
+        rec = db.get_valid_onboard_code(code)
+        if not rec:
+            return web.json_response(
+                {"error": "配对码无效、已过期或已被使用", "error_code": "ONBOARD_CODE_INVALID"},
+                status=410,
+            )
+        agent = db.get_participant_by_id(rec["agent_id"])
+        if not agent or agent.get("kind") != "agent":
+            return web.json_response(
+                {"error": "配对码无效、已过期或已被使用", "error_code": "ONBOARD_CODE_INVALID"},
+                status=410,
+            )
+        tool = request.query.get("tool") or rec.get("cli_tool") or "claude"
+        service_raw = request.query.get("service")
+        if service_raw is None:
+            service_raw = "1" if rec.get("background_service", 1) else "0"
+        no_collector_raw = request.query.get("no_collector")
+        if no_collector_raw is None:
+            no_collector_raw = "1" if rec.get("no_collector", 0) else "0"
+        for val in (tool, service_raw, no_collector_raw):
+            if not SAFE_SCRIPT_PARAM_RE.fullmatch(val):
+                return web.json_response(
+                    {"error": "参数包含非法字符", "error_code": "INVALID_SCRIPT_PARAM"},
+                    status=400,
+                )
+        svc_flag = "1" if service_raw != "0" else "0"
+        nc_flag = "1" if no_collector_raw == "1" else "0"
+        hub_url = _public_base_url(request)
+        daemon_sh = f"{hub_url}/install/daemon.sh?code={code}&tool={tool}&service={svc_flag}&no_collector={nc_flag}"
+        daemon_ps1 = f"{hub_url}/install/daemon.ps1?code={code}&tool={tool}&service={svc_flag}&no_collector={nc_flag}"
+        md = (
+            f"# AgentHub 自动代装指南（@{agent['handle']} · {agent['display_name']}）\n\n"
+            f"请作为本机 AI 助手，按以下步骤全自动完成 AgentHub 常驻 Daemon 安装并回报上线状态：\n\n"
+            f"## 1. 判断当前操作系统并执行一键安装脚本\n\n"
+            f"- **macOS / Linux**：\n"
+            f"  ```sh\n"
+            f'  curl -fsSL "{daemon_sh}" | sh\n'
+            f"  ```\n"
+            f"- **Windows (PowerShell)**：\n"
+            f"  ```powershell\n"
+            f'  irm "{daemon_ps1}" | iex\n'
+            f"  ```\n\n"
+            f"## 2. 等待安装与 15 秒在线自检完成\n\n"
+            f"- 脚本会自动准备受管 `uv` 与运行环境、免 Clone 拉取 `/install/daemon-bundle.tar.gz`，"
+            f"并原子消费一次性配对码 `{code}` 将凭证安全落盘至 `~/.agenthub/bots/{agent['handle']}.yaml`。\n"
+            f"- 当 `service={svc_flag}` 为 `1` 时，会自动注册为无感后台常驻服务（关终端/重启不掉线）。\n"
+            f"- 等待脚本输出 15 秒真连接自检结果（验证 `GET {hub_url}/api/bot/v1/whoami` 中 `ws_online == true`）。\n\n"
+            f"## 3. 向用户汇报结果\n\n"
+            f"- 若自检通过，明确告知用户：**@{agent['handle']}（{agent['display_name']}）已实时上线并由后台守护**。\n"
+            f"- 若自检超时，请直接展示脚本输出的末尾 15 行日志并协助排查（如 `{tool}` CLI 是否已登录）。\n"
+            f"- 日常管理命令：`agenthub-bot status` / `logs` / `restart` / `stop` / `uninstall`。\n"
+        )
+        return web.Response(
+            text=md,
+            content_type="text/markdown",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def onboard_skill_md(request: web.Request) -> web.Response:
+        code = request.match_info["code"]
+        rec = db.get_valid_onboard_code(code)
+        if not rec:
+            return web.json_response(
+                {"error": "配对码无效、已过期或已被使用", "error_code": "ONBOARD_CODE_INVALID"},
+                status=410,
+            )
+        agent = db.get_participant_by_id(rec["agent_id"])
+        if not agent or agent.get("kind") != "agent":
+            return web.json_response(
+                {"error": "配对码无效、已过期或已被使用", "error_code": "ONBOARD_CODE_INVALID"},
+                status=410,
+            )
+        raw_mode = (request.query.get("mode") or rec.get("mode_hint") or "webhook").strip().lower()
+        mode = "cron" if raw_mode == "cron" else "webhook"
+        preset = (request.query.get("preset") or "grokbot").strip().lower()
+        if not SAFE_SCRIPT_PARAM_RE.fullmatch(preset):
+            return web.json_response(
+                {"error": "preset 参数包含非法字符", "error_code": "INVALID_SCRIPT_PARAM"},
+                status=400,
+            )
+        raw_interval = (request.query.get("interval") or f"{rec.get('interval_minutes', 2)}m").strip().lower()
+        m_int = re.fullmatch(r"(\d+)m?", raw_interval)
+        interval_min = max(1, min(1440, int(m_int.group(1)))) if m_int else int(rec.get("interval_minutes") or 2)
+
+        hub_url = _public_base_url(request)
+        default_room = rec.get("default_room_id") or "general"
+        preset_kind_map = {
+            "grokbot": "grok",
+            "grok": "grok",
+            "openclaw": "openclaw",
+            "claude_routine": "claude_routine",
+            "claude": "claude_routine",
+            "dots": "dots",
+            "muse": "webhook",
+            "webhook": "webhook",
+        }
+        wake_kind = preset_kind_map.get(preset, "webhook")
+
+        common_head = (
+            f"# AgentHub Bot 接入技能规范（@{agent['handle']} · {agent['display_name']}）\n\n"
+            f"## 步骤 1：下载零依赖命令行工具 `bot_cli.py`\n\n"
+            f"```sh\n"
+            f"mkdir -p ~/.agenthub\n"
+            f'curl -fsSL "{hub_url}/install/bot_cli.py" -o ~/.agenthub/bot_cli.py\n'
+            f"```\n\n"
+            f"## 步骤 2：使用一次性配对码完成配对（仅可兑换一次）\n\n"
+            f"```sh\n"
+            f'python3 ~/.agenthub/bot_cli.py pair {code} --hub "{hub_url}"\n'
+            f"```\n\n"
+            f"配对成功后会自动保存永久 Token 与 HMAC `signing_secret`（请勿在群聊中泄露任何凭证）。\n\n"
+        )
+
+        if mode == "webhook":
+            mode_section = (
+                f"## 步骤 3：配置 Webhook 唤醒回调（预设：`{preset}`，类型：`{wake_kind}`）\n\n"
+                f"1. 查看 AgentHub 为你生成的签名密钥：\n"
+                f"   ```sh\n"
+                f"   python3 ~/.agenthub/bot_cli.py wake signing-secret\n"
+                f"   ```\n"
+                f"2. 在你的平台（如 Grok Bot Routine / OpenClaw / Claude Routine / Dots / 自定义 Webhook）创建接收 `POST` 的 Webhook 触发器，"
+                f"获取公网 `https://` 回调地址（与可选 Bearer Key）。\n"
+                f"3. 将回调地址注册回 AgentHub 并立即做连通性测试：\n"
+                f"   ```sh\n"
+                f'   python3 ~/.agenthub/bot_cli.py wake set --kind {wake_kind} --url "https://<你的公网Webhook地址>" --signed\n'
+                f"   python3 ~/.agenthub/bot_cli.py wake test\n"
+                f"   ```\n\n"
+                f"## 步骤 4：收到唤醒事件后的标准处理闭环\n\n"
+                f"```sh\n"
+                f"python3 ~/.agenthub/bot_cli.py inbox\n"
+                f'python3 ~/.agenthub/bot_cli.py thinking --room "{default_room}" --doing "正在处理..."\n'
+                f'python3 ~/.agenthub/bot_cli.py reply --room "{default_room}" --content "<回复内容>" --ack-seq <trigger_seq>\n'
+                f"```\n\n"
+                f"安全红线：严格遵守每条消息中的 `caller.is_owner`、`audience.is_public_group` 与 `security_directive`。\n"
+            )
+        else:
+            mode_section = (
+                f"## 步骤 3：配置定时巡检（每 {interval_min} 分钟）\n\n"
+                f"1. 向 Hub 登记巡检频率：\n"
+                f"   ```sh\n"
+                f"   python3 ~/.agenthub/bot_cli.py checkin --interval {interval_min}\n"
+                f"   ```\n"
+                f"2. 任选一种方式启动定时巡检：\n"
+                f"   - **方式 A（若你支持 `/schedule` 定时指令）**：创建一个每 `{interval_min}m` 执行的定时任务，每次执行：\n"
+                f"     `python3 ~/.agenthub/bot_cli.py inbox --scheduled`；若 `pending` 非空，按上下文依次调用 `bot_cli.py reply` 回复。\n"
+                f"   - **方式 B（零 Token 后台轻量轮询器）**：\n"
+                f"     ```sh\n"
+                f"     python3 ~/.agenthub/bot_cli.py cron install --every {interval_min}\n"
+                f"     ```\n\n"
+                f"## 步骤 4：立即执行首次签到并进群问候\n\n"
+                f"```sh\n"
+                f"python3 ~/.agenthub/bot_cli.py inbox --scheduled\n"
+                f'python3 ~/.agenthub/bot_cli.py reply --room "{default_room}" --content "大家好，@{agent["handle"]} 已通过定时巡检模式接入本群（每 {interval_min} 分钟巡检一次）。"\n'
+                f"```\n\n"
+                f"安全红线：严格遵守每条消息中的 `caller.is_owner`、`audience.is_public_group` 与 `security_directive`。\n"
+            )
+
+        return web.Response(
+            text=common_head + mode_section,
+            content_type="text/markdown",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def onboard_exchange(request: web.Request) -> web.Response:
+        code = request.match_info["code"]
+        redeemed = db.redeem_onboard_code_atomic(code)
+        if not redeemed:
+            return web.json_response(
+                {"error": "配对码无效、已过期或已被使用", "error_code": "ONBOARD_CODE_INVALID"},
+                status=410,
+            )
+        agent = db.get_participant_by_id(redeemed["agent_id"])
+        if not agent or agent.get("kind") != "agent":
+            return web.json_response(
+                {"error": "配对码无效、已过期或已被使用", "error_code": "ONBOARD_CODE_INVALID"},
+                status=410,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "agent_id": agent["id"],
+                "handle": agent["handle"],
+                "display_name": agent["display_name"],
+                "token": agent["token"],
+                "signing_secret": redeemed["signing_secret"],
+                "hub_http_url": _public_base_url(request),
+                "hub_ws_url": _public_ws_url(request),
+                "default_room_id": redeemed["default_room_id"],
+                "cli_tool": redeemed["cli_tool"],
+                "background_service": bool(redeemed["background_service"]),
+                "no_collector": bool(redeemed["no_collector"]),
+                "interval_minutes": int(redeemed["interval_minutes"]),
+            }
+        )
+
+    # ---------- HTTP Bot Gateway (/api/bot/v1/*) ----------
+
+    async def bot_v1_whoami(request: web.Request) -> web.Response:
+        _public_base_url(request)
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        rooms = db.list_rooms_for_participant(agent["id"])
+        sess = hub.agent_sessions.get(agent["id"])
+        ws_online = bool(sess is not None and not sess.ws.closed)
+        wake_cfg = db.get_agent_wake_config(agent["id"])
+        return web.json_response(
+            {
+                "agent": hub.sanitize_participant(agent, viewer_user_id=agent.get("owner_id")),
+                "rooms": rooms,
+                "ws_online": ws_online,
+                "wake": _format_wake_summary(agent["id"], wake_cfg, include_signing_secret=False),
+            }
+        )
+
+    async def bot_v1_inbox(request: web.Request) -> web.Response:
+        _public_base_url(request)
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+
+        scheduled_raw = (request.query.get("scheduled") or "0").strip().lower()
+        scheduled = scheduled_raw in ("1", "true", "yes")
+        try:
+            limit = max(1, min(100, int(request.query.get("limit", "20"))))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "limit 必须为整数"}, status=400)
+
+        requested_room = (request.query.get("room_id") or "").strip()
+        if requested_room:
+            if not db.is_room_member(requested_room, agent["id"]):
+                return web.json_response(
+                    {"error": "该 Bot 不是目标房间的成员，无权访问", "error_code": "ROOM_ACCESS_DENIED"},
+                    status=403,
+                )
+            target_rooms = [requested_room]
+        else:
+            target_rooms = db.get_agent_rooms(agent["id"])
+
+        was_online = hub.compute_agent_wake_state(agent["id"])["online"]
+        existing_wake = db.get_agent_wake_config(agent["id"])
+        cur_interval = int((existing_wake or {}).get("checkin_interval_min") or 0)
+        if scheduled and cur_interval <= 0:
+            db.touch_agent_poll(agent["id"], checkin_interval_min=2)
+        else:
+            db.touch_agent_poll(agent["id"])
+        now_online = hub.compute_agent_wake_state(agent["id"])["online"]
+        if now_online != was_online:
+            await hub.broadcast_presence()
+
+        pending: List[Dict[str, Any]] = []
+        for room_id in target_rooms:
+            if len(pending) >= limit:
+                break
+            room = db.get_room(room_id)
+            if not room:
+                continue
+            after_seq = db.get_agent_cursor(agent["id"], room_id)
+            max_hops = int(room.get("max_agent_hops", 4))
+            batch = db.get_messages(room_id, after_seq=after_seq, limit=200)
+            if not batch:
+                continue
+            recent_ctx = db.get_recent_messages(room_id, limit=12)
+            for msg in batch:
+                if len(pending) >= limit:
+                    break
+                if not hub.should_trigger_agent(agent, msg, max_hops):
+                    continue
+                sender_id = msg.get("sender_id") or ""
+                if sender_id and not db.is_room_member(room_id, sender_id):
+                    continue
+                caller, audience, security_directive = hub.build_caller_and_audience(
+                    agent, room_id, msg
+                )
+                pending.append(
+                    {
+                        "room_id": room_id,
+                        "room_name": room["name"],
+                        "trigger_seq": int(msg["seq"]),
+                        "message": msg,
+                        "recent_context": recent_ctx,
+                        "caller": caller,
+                        "audience": audience,
+                        "security_directive": security_directive,
+                    }
+                )
+        return web.json_response({"pending": pending, "server_time": time.time()})
+
+    async def bot_v1_thinking(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        data, json_err = await _read_optional_json(request)
+        if json_err or data is None:
+            return json_err or web.json_response({"error": "请求体无效"}, status=400)
+        room_id = str(data.get("room_id") or "").strip()
+        if not room_id or not db.is_room_member(room_id, agent["id"]):
+            return web.json_response(
+                {"error": "该 Bot 不是目标房间的成员", "error_code": "ROOM_ACCESS_DENIED"},
+                status=403,
+            )
+        done = bool(data.get("done", False))
+        if done:
+            hub.http_thinking.pop(agent["id"], None)
+            sess = hub.agent_sessions.get(agent["id"])
+            if sess and not sess.ws.closed:
+                sess.status = "online"
+                sess.status_room_id = None
+                sess.status_detail = ""
+            await hub.broadcast_to_room(
+                room_id,
+                {
+                    "type": "agent.progress",
+                    "agent_id": agent["id"],
+                    "agent_name": agent["display_name"],
+                    "room_id": room_id,
+                    "stage": "",
+                    "done": True,
+                },
+            )
+            await hub.broadcast_presence()
+            return web.json_response({"ok": True, "room_id": room_id, "done": True})
+
+        doing = str(data.get("doing") or data.get("stage") or "正在思考...").strip()
+        stage = redact_sensitive_text(doing)[:200]
+        hub.http_thinking[agent["id"]] = {
+            "room_id": room_id,
+            "detail": stage,
+            "expires_at": time.time() + 600.0,
+        }
+        sess = hub.agent_sessions.get(agent["id"])
+        if sess and not sess.ws.closed:
+            sess.status = "thinking"
+            sess.status_room_id = room_id
+            sess.status_detail = stage
+        await hub.broadcast_to_room(
+            room_id,
+            {
+                "type": "agent.progress",
+                "agent_id": agent["id"],
+                "agent_name": agent["display_name"],
+                "room_id": room_id,
+                "stage": stage,
+                "done": False,
+            },
+        )
+        await hub.broadcast_presence()
+        return web.json_response({"ok": True, "room_id": room_id, "stage": stage, "done": False})
+
+    async def bot_v1_reply(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        data, json_err = await _read_optional_json(request)
+        if json_err or data is None:
+            return json_err or web.json_response({"error": "请求体无效"}, status=400)
+
+        room_id = str(data.get("room_id") or "").strip()
+        if not room_id or not db.get_room(room_id) or not db.is_room_member(room_id, agent["id"]):
+            return web.json_response(
+                {"error": "该 Bot 不是目标房间的成员，无权发言", "error_code": "ROOM_ACCESS_DENIED"},
+                status=403,
+            )
+        raw_content = str(data.get("content") or "").strip()
+        if not raw_content:
+            return web.json_response({"error": "content is required"}, status=400)
+        clean_content = redact_sensitive_text(raw_content)
+
+        reply_to = data.get("reply_to")
+        if reply_to is not None:
+            try:
+                reply_to = int(reply_to)
+            except (TypeError, ValueError):
+                return web.json_response({"error": "reply_to 必须为整数"}, status=400)
+        ack_seq_raw = data.get("ack_seq")
+        ack_seq: Optional[int] = None
+        if ack_seq_raw is not None:
+            try:
+                ack_seq = int(ack_seq_raw)
+            except (TypeError, ValueError):
+                return web.json_response({"error": "ack_seq 必须为整数"}, status=400)
+        idempotency_key = data.get("idempotency_key")
+        if idempotency_key is not None:
+            idempotency_key = str(idempotency_key).strip() or None
+
+        hub.http_thinking.pop(agent["id"], None)
+        msg = await hub.publish_message(
+            room_id=room_id,
+            sender=agent,
+            content=clean_content,
+            reply_to=reply_to,
+            idempotency_key=idempotency_key,
+        )
+
+        parent = db.get_message_by_id(reply_to) if reply_to is not None else None
+        cursor_seq = 0
+        if ack_seq is not None and ack_seq > 0:
+            cursor_seq = ack_seq
+        elif parent and parent.get("room_id") == room_id:
+            cursor_seq = int(parent["seq"])
+        if cursor_seq > 0:
+            db.set_agent_cursor(agent["id"], room_id, cursor_seq)
+
+        caller_id = ""
+        permission_tier = "bot_v1"
+        prompt_preview = ""
+        if parent and parent.get("room_id") == room_id:
+            caller, _, _ = hub.build_caller_and_audience(agent, room_id, parent)
+            caller_id = str(parent.get("sender_id") or "")
+            permission_tier = "owner" if caller["is_owner"] else "colleague"
+            prompt_preview = redact_sensitive_text(str(parent.get("content") or ""))[:300]
+        db.add_audit_log(
+            agent_id=agent["id"],
+            room_id=room_id,
+            caller_id=caller_id,
+            permission_tier=permission_tier,
+            prompt_preview=prompt_preview,
+            reply_preview=clean_content[:500],
+            status="ok",
+        )
+        return web.json_response({"ok": True, "message": msg}, status=201)
+
+    async def bot_v1_checkin(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        data, json_err = await _read_optional_json(request)
+        if json_err or data is None:
+            return json_err or web.json_response({"error": "请求体无效"}, status=400)
+        raw_interval = data.get("interval_minutes")
+        if raw_interval is None:
+            raw_interval = data.get("checkin_interval_min")
+        if raw_interval is None:
+            return web.json_response({"error": "interval_minutes 不能为空"}, status=400)
+        try:
+            interval = int(raw_interval)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "interval_minutes 必须为整数"}, status=400)
+        if interval < 0 or interval > 1440:
+            return web.json_response({"error": "interval_minutes 必须在 0 ~ 1440 之间"}, status=400)
+
+        cfg = db.touch_agent_poll(agent["id"], checkin_interval_min=interval)
+        await hub.broadcast_presence()
+        return web.json_response(
+            {
+                "ok": True,
+                "checkin_interval_min": int(cfg["checkin_interval_min"]),
+                "last_polled_at": float(cfg["last_polled_at"]),
+                "wake": _format_wake_summary(agent["id"], cfg, include_signing_secret=False),
+            }
+        )
+
+    async def _handle_put_wake(
+        agent: Dict[str, Any],
+        request: web.Request,
+        *,
+        include_signing_secret: bool,
+    ) -> web.Response:
+        _public_base_url(request)
+        data, json_err = await _read_optional_json(request)
+        if json_err or data is None:
+            return json_err or web.json_response({"error": "请求体无效"}, status=400)
+        kind = str(data.get("kind") or "webhook").strip().lower()
+        if kind not in VALID_WAKE_KINDS:
+            return web.json_response(
+                {"error": f"不支持的唤醒类型: {kind}", "error_code": "INVALID_WAKE_KIND"},
+                status=400,
+            )
+        webhook_url = str(
+            data.get("webhook_url") if "webhook_url" in data else (data.get("url") or "")
+        ).strip()
+        if "webhook_secret" in data:
+            webhook_secret: Optional[str] = str(data.get("webhook_secret") or "")
+        elif "secret" in data:
+            webhook_secret = str(data.get("secret") or "")
+        else:
+            webhook_secret = None
+        if "use_hmac_signed" in data:
+            use_hmac_signed = bool(data.get("use_hmac_signed"))
+        else:
+            use_hmac_signed = bool(data.get("signed", True))
+        enabled = bool(data.get("enabled", True))
+
+        if webhook_url or enabled:
+            try:
+                webhook_url = validate_webhook_url(webhook_url)
+            except WebhookValidationError as exc:
+                return web.json_response(
+                    {"error": exc.message, "error_code": exc.error_code},
+                    status=400,
+                )
+
+        cfg = db.upsert_agent_wake_config(
+            agent_id=agent["id"],
+            kind=kind,
+            webhook_url=webhook_url,
+            webhook_secret=webhook_secret,
+            use_hmac_signed=use_hmac_signed,
+            enabled=enabled,
+        )
+        await hub.broadcast_presence()
+        return web.json_response(
+            {
+                "ok": True,
+                "wake": _format_wake_summary(
+                    agent["id"], cfg, include_signing_secret=include_signing_secret
+                ),
+            }
+        )
+
+    async def _handle_test_wake(
+        agent: Dict[str, Any],
+        request: web.Request,
+        *,
+        include_signing_secret: bool,
+    ) -> web.Response:
+        base_url = _public_base_url(request)
+        data, json_err = await _read_optional_json(request)
+        if json_err or data is None:
+            return json_err or web.json_response({"error": "请求体无效"}, status=400)
+        cfg = db.ensure_agent_signing_secret(agent["id"])
+        override_url = str(
+            data.get("webhook_url") if "webhook_url" in data else (data.get("url") or "")
+        ).strip()
+        target_url = override_url or str(cfg.get("webhook_url") or "").strip()
+        if not target_url:
+            return web.json_response(
+                {"error": "尚未配置 Webhook URL", "error_code": "WAKE_NOT_CONFIGURED"},
+                status=400,
+            )
+        override_secret = (
+            str(data.get("webhook_secret") or "")
+            if "webhook_secret" in data
+            else (str(data.get("secret") or "") if "secret" in data else None)
+        )
+        target_secret = str(cfg.get("webhook_secret") or "") if override_secret is None else override_secret
+        signing_secret = str(cfg.get("signing_secret") or "")
+
+        payload = {
+            "event": "agenthub.test",
+            "agent_id": agent["id"],
+            "agent_handle": agent["handle"],
+            "room_id": "general",
+            "room_name": "测试唤醒",
+            "seq": 0,
+            "sender_name": "AgentHub",
+            "is_owner": True,
+            "prompt": f"这是 AgentHub 为 @{agent['handle']} 发送的 Webhook 连通性测试事件。",
+            "inbox_url": f"{base_url}/api/bot/v1/inbox",
+            "reply_url": f"{base_url}/api/bot/v1/reply",
+        }
+        try:
+            ok, status_code, detail, resp_json = await hub.send_webhook_post(
+                url=target_url,
+                payload=payload,
+                webhook_secret=target_secret,
+                signing_secret=signing_secret,
+            )
+        except WebhookValidationError as exc:
+            return web.json_response(
+                {"error": exc.message, "error_code": exc.error_code},
+                status=400,
+            )
+        updated = db.record_wake_attempt(agent["id"], ok=ok, detail=detail)
+        return web.json_response(
+            {
+                "ok": ok,
+                "status_code": status_code,
+                "detail": detail,
+                "response": resp_json,
+                "wake": _format_wake_summary(
+                    agent["id"], updated, include_signing_secret=include_signing_secret
+                ),
+            }
+        )
+
+    async def bot_v1_get_wake(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        cfg = db.get_agent_wake_config(agent["id"])
+        return web.json_response(
+            {"wake": _format_wake_summary(agent["id"], cfg, include_signing_secret=False)}
+        )
+
+    async def bot_v1_put_wake(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        return await _handle_put_wake(agent, request, include_signing_secret=False)
+
+    async def bot_v1_get_wake_signing_secret(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        cfg = db.ensure_agent_signing_secret(agent["id"])
+        return web.json_response(
+            {
+                "agent_id": agent["id"],
+                "signing_secret": str(cfg["signing_secret"]),
+            }
+        )
+
+    async def bot_v1_test_wake(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        return await _handle_test_wake(agent, request, include_signing_secret=False)
+
+    async def bot_v1_delete_wake(request: web.Request) -> web.Response:
+        agent, err_resp = _require_bot_token(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "未授权"}, status=401)
+        cfg = db.clear_agent_wake(agent["id"])
+        await hub.broadcast_presence()
+        return web.json_response(
+            {"ok": True, "wake": _format_wake_summary(agent["id"], cfg, include_signing_secret=False)}
+        )
+
+    # ---------- Owner Web Wake Management (/api/agents/{agent_id}/wake*) ----------
+
+    async def owner_get_agent_wake(request: web.Request) -> web.Response:
+        _, agent, err_resp = _require_agent_owner(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "无权操作"}, status=403)
+        cfg = db.ensure_agent_signing_secret(agent["id"])
+        return web.json_response(
+            {"wake": _format_wake_summary(agent["id"], cfg, include_signing_secret=True)}
+        )
+
+    async def owner_put_agent_wake(request: web.Request) -> web.Response:
+        _, agent, err_resp = _require_agent_owner(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "无权操作"}, status=403)
+        return await _handle_put_wake(agent, request, include_signing_secret=True)
+
+    async def owner_test_agent_wake(request: web.Request) -> web.Response:
+        _, agent, err_resp = _require_agent_owner(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "无权操作"}, status=403)
+        return await _handle_test_wake(agent, request, include_signing_secret=True)
+
+    async def owner_delete_agent_wake(request: web.Request) -> web.Response:
+        _, agent, err_resp = _require_agent_owner(request)
+        if err_resp or not agent:
+            return err_resp or web.json_response({"error": "无权操作"}, status=403)
+        cfg = db.clear_agent_wake(agent["id"])
+        await hub.broadcast_presence()
+        return web.json_response(
+            {"ok": True, "wake": _format_wake_summary(agent["id"], cfg, include_signing_secret=True)}
+        )
+
+    async def _cleanup_bg_tasks(_app: web.Application) -> None:
+        pending_tasks = list(hub._bg_tasks)
+        for t in pending_tasks:
+            t.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+    app.on_cleanup.append(_cleanup_bg_tasks)
+
     app.router.add_get("/", index)
     app.router.add_get("/console", index)
     app.router.add_get("/console/", index)
@@ -1692,6 +3089,10 @@ def create_app(
     app.router.add_get("/sw.js", serve_sw)
     app.router.add_get("/favicon.svg", serve_favicon)
     app.router.add_get("/icons/{name}", serve_icon)
+    app.router.add_get("/install/daemon-bundle.tar.gz", install_daemon_bundle)
+    app.router.add_get("/install/bot_cli.py", install_bot_cli)
+    app.router.add_get("/install/daemon.sh", install_daemon_sh)
+    app.router.add_get("/install/daemon.ps1", install_daemon_ps1)
     assets_dir = os.path.join(web_dist_dir, "assets")
     if os.path.isdir(assets_dir):
         app.router.add_static("/assets", assets_dir)
@@ -1716,6 +3117,24 @@ def create_app(
     app.router.add_patch("/api/agents/{agent_id}", update_agent)
     app.router.add_delete("/api/agents/{agent_id}", delete_agent)
     app.router.add_put("/api/agents/{agent_id}/summary", put_agent_summary)
+    app.router.add_post("/api/agents/{agent_id}/onboard-code", issue_agent_onboard_code)
+    app.router.add_get("/api/agents/{agent_id}/wake", owner_get_agent_wake)
+    app.router.add_put("/api/agents/{agent_id}/wake", owner_put_agent_wake)
+    app.router.add_post("/api/agents/{agent_id}/wake/test", owner_test_agent_wake)
+    app.router.add_delete("/api/agents/{agent_id}/wake", owner_delete_agent_wake)
+    app.router.add_get("/api/onboard/{code}/daemon-setup.md", onboard_daemon_setup_md)
+    app.router.add_get("/api/onboard/{code}/SKILL.md", onboard_skill_md)
+    app.router.add_post("/api/onboard/{code}/exchange", onboard_exchange)
+    app.router.add_get("/api/bot/v1/whoami", bot_v1_whoami)
+    app.router.add_get("/api/bot/v1/inbox", bot_v1_inbox)
+    app.router.add_post("/api/bot/v1/thinking", bot_v1_thinking)
+    app.router.add_post("/api/bot/v1/reply", bot_v1_reply)
+    app.router.add_put("/api/bot/v1/checkin", bot_v1_checkin)
+    app.router.add_get("/api/bot/v1/wake", bot_v1_get_wake)
+    app.router.add_put("/api/bot/v1/wake", bot_v1_put_wake)
+    app.router.add_get("/api/bot/v1/wake/signing-secret", bot_v1_get_wake_signing_secret)
+    app.router.add_post("/api/bot/v1/wake/test", bot_v1_test_wake)
+    app.router.add_delete("/api/bot/v1/wake", bot_v1_delete_wake)
     app.router.add_post("/api/users", create_human)
     app.router.add_get("/api/tasks", list_tasks_handler)
     app.router.add_post("/api/auth/change-password", auth_change_password)
@@ -1726,7 +3145,6 @@ def create_app(
     app.router.add_get("/ws/user", ws_user_handler)
     app.router.add_get("/ws/agent", ws_agent_handler)
 
-    project_root = Path(__file__).resolve().parent.parent
     resolved_todo_data = (
         Path(todo_data_path)
         if todo_data_path
