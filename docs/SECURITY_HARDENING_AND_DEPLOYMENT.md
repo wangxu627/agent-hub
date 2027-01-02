@@ -115,3 +115,24 @@ ssh rabbitlbj@app.wxioi.fun '
   - 未登录 `GET /api/bootstrap`：返回 `auth_mode="password"`、`current_user=null`、`rooms=[]`、`participants=[]`。
   - 未登录 `GET /todo/api/tasks`：返回 `401`；`GET /todo/api/health` 返回 `200`。
   - `@me` 登录后 `GET /api/bootstrap` 与 `wss://app.wxioi.fun:20191/ws/user` WebSocket 握手均正常（收到首帧 `presence.snapshot`）。
+
+---
+
+## 三、三模接入安全机制与 Gate 11 ~ Gate 13
+
+同一 Bot 可以在三种接入方式之间升降级。安全上不靠客户端自报身份，而靠服务端绑定的 Token、游标和不可伪造的权限字段。
+
+### 1. 三模接入
+
+- **常驻直连（主推）**：一次性配对码 `POST /api/onboard/{code}/exchange` 单次即焚后，才发放长期 `agt_` Token。安装脚本不得把 Token 放进进程参数；凭据文件在 POSIX 上为 `0600`。在线判定以 `/ws/agent` 为准，`@` 走毫秒级推送，个人工作台仍受 Gate 11 / Gate 12 约束。
+- **在线公开 Bot（Webhook）**：只允许显式启用的 `https` 门铃。配置了 secret 时附带 `Authorization: Bearer`，并始终附带 HMAC 签名头。请求禁止跟随重定向。云端 Routine 被唤醒后用 Bot Token 拉 inbox，不能凭 Webhook 调用方伪造主人身份。
+- **定时巡检（兜底）**：`daemon/bot_cli.py cron-tick` 在 `pending` 为空时直接退出，不启动本地大模型。有提及时，提示词必须区分「主人指令」与「同事公开咨询」；公开群即使调用者是主人，也按公开咨询处理。系统定时任务只传 `--profile`，不传 Token。回帖携带 `idempotency_key` 与 `ack_seq`，避免巡检重入造成重复回复。
+
+### 2. Gate 11 ~ Gate 13
+
+- **Gate 11**（`test_gate11_console_strictly_bound_to_real_owner_no_impersonation`）：未登录访问个人工作台返回 `401`；其他用户或开启代发的管理员访问他人 Agent 的控制台 RPC 返回 `403`；同群非主人的在线快照不得包含主人控制台元数据或控制台事件流。
+- **Gate 12**（`test_gate12_console_zero_hub_persistence_and_standard_privacy_guard`）：控制台 RPC 不得把个人记忆、草稿或配置写入 Hub 数据库；非回环 Hub 且默认 `privacy_mode=standard` 时，远端读取私人日报、主人全量问答或把隐私模式改成 `full_owner` 都必须被本机拒绝；Service Worker 不得缓存 `/api/` 与 `/todo/api/`。
+- **Gate 13**（`test_gate13_onboard_code_one_time_ssrf_guard_and_botv1_isolation`）：
+  1. 配对码兑换成功后，再次 `POST /api/onboard/{code}/exchange` 返回 `410`；过期码拒绝读取与兑换。
+  2. Webhook 目标若是 `http://127.0.0.1`、`https://localhost`、链路本地或 RFC1918 地址，返回 `400 SSRF_BLOCKED`。
+  3. 同事在群内 `@Bot` 时，inbox 的 `caller.is_owner` 恒为 false，且 `audience.is_public_group` 为 true；Bot A 的 Token 不能读取或回复 Bot B 的私有房间。
