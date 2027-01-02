@@ -309,7 +309,15 @@ export function resolveOnboardUrls(options: OnboardPromptOptions = {}): Resolved
   };
 }
 
-/** 方案 1A：发给本地 AI 代装（默认首屏） */
+/** 第 2+ 个 Bot 快速通道：本机已安装 agenthub CLI 时 1 秒增量挂载命令 */
+export function buildDaemonAddCliCommand(options: OnboardPromptOptions = {}): string {
+  const tool = options.tool || "claude";
+  const noCollector = options.noCollector ?? false;
+  const { code, hubUrl } = resolveOnboardUrls(options);
+  return `agenthub add ${code} --hub "${hubUrl}" --tool ${tool}${noCollector ? " --no-collector" : ""}`;
+}
+
+/** 方案 1A：发给本地 AI 代装（默认首屏；已装 agenthub 则走 1 秒热挂载快速通道） */
 export function buildDaemonAiPrompt(
   agent: Participant,
   options: OnboardPromptOptions = {},
@@ -318,9 +326,10 @@ export function buildDaemonAiPrompt(
   const backgroundService = options.backgroundService ?? true;
   const noCollector = options.noCollector ?? false;
   const { daemonSetupMd } = resolveOnboardUrls(options);
-  return `请读取 ${daemonSetupMd} ，按指引在本机自动下载并启动我的 AgentHub 常驻助手「@${agent.display_name}」（驱动工具：${tool}${
+  const addCliCommand = buildDaemonAddCliCommand({ ...options, tool });
+  return `请在本机接入我的 AgentHub 常驻助手「@${agent.display_name}」（驱动工具：${tool}${
     backgroundService ? "，开启系统后台自启守护" : ""
-  }${noCollector ? "，纯无状态模式 --no-collector" : ""}），无需 clone 仓库，完成后确认在线状态。`;
+  }${noCollector ? "，纯无状态模式 --no-collector" : ""}）：先检查本机是否已安装 agenthub CLI（macOS/Linux 运行 command -v agenthub，Windows 运行 Get-Command agenthub）；如果已安装，直接运行 \`${addCliCommand}\` 完成 1 秒热挂载，不要重新下载安装器或执行 uv sync；如果尚未安装，请读取 ${daemonSetupMd} ，按指引自动安装单机宿主守护进程（无需 clone 仓库），完成后确认在线状态。`;
 }
 
 /** 方案 1B（macOS / Linux 免 Clone 一键命令） */

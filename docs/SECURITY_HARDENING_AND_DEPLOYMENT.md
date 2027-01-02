@@ -136,3 +136,40 @@ ssh rabbitlbj@app.wxioi.fun '
   1. 配对码兑换成功后，再次 `POST /api/onboard/{code}/exchange` 返回 `410`；过期码拒绝读取与兑换。
   2. Webhook 目标若是 `http://127.0.0.1`、`https://localhost`、链路本地或 RFC1918 地址，返回 `400 SSRF_BLOCKED`。
   3. 同事在群内 `@Bot` 时，inbox 的 `caller.is_owner` 恒为 false，且 `audience.is_public_group` 为 true；Bot A 的 Token 不能读取或回复 Bot B 的私有房间。
+
+---
+
+## 四、Route A：单机多 Bot 宿主与零重复下载增量接入
+
+在「一台电脑接入多个常驻 Bot」的场景下，Route A 将原本「每个 Bot 一个独立守护进程 + 各自重复下载运行时」演进为**单机宿主 + 官方 CLI + 版本化运行时**：
+
+### 1. 单机多 Bot 宿主（`DaemonSupervisor`）
+- 一台电脑只运行 **1 个宿主守护进程**，统一读取 `~/.agenthub/bots/*.yaml` 并并发管理其中的多个 Bot；每个 Bot 仍使用各自独立的 `agt_` Token、游标与凭据文件（POSIX 权限 `0600`）。
+- 所有 Bot 共享宿主进程内唯一的 `CollectorService` 实例，避免多进程同时写 `~/.agenthub/collector/memory.db` 引发 SQLite 写锁竞争与重复汇总。
+- 新增 Bot 通过 `agenthub add` 完成一次性配对码兑换并写入 `~/.agenthub/bots/{handle}.yaml` 后，宿主热加载配置并拉起新 Bot，**对已有 Bot 零停机**。
+
+### 2. 官方 `agenthub` CLI
+`agenthub-bot` 保留为兼容别名；日常管理统一使用 `agenthub`：
+
+| 命令 | 说明 |
+| --- | --- |
+| `agenthub setup` | 首次安装/配置本机单机宿主与受管运行时 |
+| `agenthub add <code> --hub <url> --tool <tool>` | 用一次性配对码增量挂载新 Bot（纯无状态模式追加 `--no-collector`） |
+| `agenthub list` | 列出本机已接入的 Bot |
+| `agenthub status` | 查看单机宿主与各 Bot 运行/在线状态 |
+| `agenthub start [handle]` | 启动宿主或指定 Bot |
+| `agenthub stop [handle]` | 停止宿主或指定 Bot |
+| `agenthub restart [handle]` | 重启宿主或指定 Bot |
+| `agenthub logs [handle]` | 查看宿主或指定 Bot 日志 |
+| `agenthub remove <handle>` | 移除本机已接入的 Bot |
+| `agenthub doctor` | 诊断环境、运行时版本与 Hub 连通性 |
+| `agenthub autostart status` | 查看后台自启状态 |
+| `agenthub update` | 用 `HEAD /install/daemon-bundle.tar.gz` 对比 ETag 并切换到新版本运行时 |
+
+### 3. 版本化运行时目录（规避 Windows 文件锁）
+- 运行时按包内容哈希解压到 `~/.agenthub/runtime/versions/<etag12>/`，由 `~/.agenthub/runtime/active.json` 记录当前激活版本。
+- 升级或接入新 Bot 只写入新的版本目录并原子切换 `active.json`，**不覆盖**正在被运行中进程加载的 `.py` / `.pyd` / `.exe` 文件，避免 Windows 上因文件被占用（`WinError 32`）导致升级失败；旧版本目录由 `agenthub doctor` / `update` 择机清理。
+
+### 4. 零重复下载与 1 秒快速接入
+- `/install/daemon-bundle.tar.gz` 同时注册 `GET` 与 `HEAD`：`HEAD` 返回与 `GET` 完全一致的 `ETag` 且响应体为空，带 `If-None-Match` 命中时返回 `304`；安装器与 `agenthub update` 仅需一次 `HEAD` 即可判断本地版本是否最新。
+- `/api/onboard/{code}/daemon-setup.md` 第 1 步先要求本地 AI 检测 `agenthub` 是否已安装（`command -v agenthub` / `Get-Command agenthub`）：已安装则直接执行 `agenthub add {code} --hub "{hub_url}" --tool {tool}`（`no_collector=1` 时附带 `--no-collector`），**不得**重新下载安装器或重新 `uv sync`；未安装才走零 Clone 一键安装脚本。
