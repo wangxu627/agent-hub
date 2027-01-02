@@ -67,6 +67,20 @@ uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --toke
 
 自动发现本机已安装的 AI Agent（WorkBuddy / CodeBuddy / MiniMax Code / Antigravity / OMP / Claude Code / Codex / ZCode / GitHub Copilot CLI / OpenCode）、MCP 与 Git 仓库，增量采集历史工作、每日/每周汇报与项目状态卡（存入 `~/.agenthub/collector/memory.db`），支持本机直接汇报问答及融合入 AgentHub 数字替身。
 
+### 4.1 单进程融合架构（推荐）
+
+PC 端日常只需运行**唯一常驻进程** `daemon.agent_daemon`：同一进程内同时承载「群聊工作助手」与内嵌懒加载的 `CollectorService`，无需再打开任何本地 Python 桌面窗口。在浏览器打开网页端 **`/console`「个人工作台」** 即可完成工具资产扫描、采集源勾选与周期/模型配置热更新、立即增量采集、随手记、日/周报与项目状态卡查看、双视角问答测试，以及公开沙盒（`drafts/` 草稿审阅、脱敏预检、确认发布 / 紧急撤下 `published/`、编辑 `policy.md`）。Hub 侧严格以登录会话绑定真实主人，所有控制台 RPC 内容零落盘，不写入服务端数据库。
+
+```bash
+# PC 端唯一常驻进程：群聊工作助手 + 网页端 /console 个人工作台（默认挂载 CollectorService）
+uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --token <TOKEN> --adapter cli --cli-tool omp
+
+# 仅需无状态群聊机器人、不挂载个人工作台时显式关闭
+uv run python -m daemon.agent_daemon --hub "ws://127.0.0.1:8765/ws/agent" --token <TOKEN> --adapter cli --cli-tool omp --no-collector
+```
+
+旧版 Tkinter 桌面 GUI（`daemon/collector/gui.py`、`--gui`）与 `scripts/start_collector.*` 启动脚本已移除，彻底消除 `_tkinter` 依赖与双进程写锁/重复汇总冲突；纯命令行子命令（`--scan / --init / --once / --collect-only / --ask / --note / --report / --curate-draft`）继续保留供终端脚本调用：
+
 ```bash
 # 扫描本机 AI 工具、MCP 与活跃 Git 仓库
 uv run python -m daemon.collector --scan
@@ -78,17 +92,25 @@ uv run python -m daemon.collector --init
 uv run python -m daemon.collector --once
 uv run python -m daemon.collector --collect-only
 
-# 后台定时守护采集 + 汇总
+# 后台定时守护采集 + 汇总（单进程融合模式下也可在网页端开启自动采集开关）
 uv run python -m daemon.collector --daemon
 
 # 随手记 & 本地自然语言提问（支持 owner / colleague 双视角隔离）
 uv run python -m daemon.collector --note "完成需求评审，周三发版" --project "订单重构"
 uv run python -m daemon.collector --ask "这两天我主要推进了哪些项目？" --scope owner
 uv run python -m daemon.collector --ask "这周有哪些对外进展？" --scope colleague
-
-# 启动轻量桌面控制台（Windows 也可直接双击 scripts\start_collector.cmd）
-uv run python -m daemon.collector --gui
 ```
+
+### 4.2 隐私模式：默认 `standard` 保守隔离
+
+网页端个人工作台默认启用 **`standard` 保守隐私模式**（`collector.console.privacy_mode: "standard"`）：
+
+- **可经远端 HTTPS/WSS 管理**：扫描（`$HOME` 前缀自动脱敏折叠为 `~`）、配置热更新、触发立即采集、随手记、查看对外日报（`daily_public`）/周报 / 脱敏项目卡、审阅草稿与脱敏预检、确认发布/撤下公开沙盒文档、编辑 `policy.md`，以及「同事视角 (`colleague`)」问答。
+- **私密内容默认不出本机**：读取 `daily_private` 个人备忘附录与执行 `owner` 全量私域问答，仅在以下任一条件放行：① 当前连接 Hub 为本机回环地址（`127.0.0.1` / `localhost` / `::1`）；② 用户在本机配置文件显式设置 `console.privacy_mode: "full_owner"`。否则本机 Daemon 拒绝并返回 `PRIVACY_MODE_RESTRICTED` 指引；远端 RPC 也无法把 `standard` 提权改成 `full_owner`，只能在本机编辑配置。另有 `"disabled"` 可完全关闭 Web 控制台能力。
+
+### 4.3 移动端 Pachat 风格适配与 PWA 独立安装
+
+Web 前端已针对手机端重构为 Pachat 风格 <768px 布局：底部四栏导航（消息 / 助手待办 / 工作台 / 我的）、二级全屏聊天页、底部抽屉弹窗与软键盘/安全区适配；提供 `web/public/manifest.webmanifest`、SVG 与多尺寸 PNG 图标（含 maskable 与 Apple Touch Icon）与安全第一的 Service Worker（`/sw.js`，静态外壳 Cache-First / 导航 Network-First，`/api/`、`/todo/api/`、`/ws/` 等鉴权与接口请求严禁缓存），支持添加到手机主屏幕以独立全屏窗口安装，并在原生通知点击时直达对应群聊。统一路由覆盖 `/`、`/rooms/:roomId`、`/console`、`/board`（兼容 `/team-todo`、`#todo`）；Team Todo 看板在 `<768px` 下提供粘性三列分段切换栏（总项目池 / WX 待办 / Amoe 待办），每次仅展示当前选中列。
 
 ## 5. 团队协作看板 & AI Agent 接单（Team Todo）
 

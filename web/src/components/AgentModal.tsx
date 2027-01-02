@@ -14,6 +14,7 @@ interface AgentModalProps {
   onToast: (title: string, body: string) => void;
 }
 
+/** 注册 Bot 并展示单进程启动命令；可选追加 --no-collector。 */
 export function AgentModal({
   open,
   initialAgent,
@@ -31,6 +32,7 @@ export function AgentModal({
   const [resultAgent, setResultAgent] = useState<Participant | null>(null);
   const [selectedTool, setSelectedTool] = useState("claude");
   const [useLan, setUseLan] = useState(false);
+  const [noCollector, setNoCollector] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -38,6 +40,7 @@ export function AgentModal({
     setError("");
     setAvatarPickerOpen(false);
     setUseLan(false);
+    setNoCollector(false);
     if (initialAgent) {
       setResultAgent(initialAgent);
       setSelectedTool(
@@ -56,7 +59,7 @@ export function AgentModal({
 
   const isLocalhost =
     window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
-  const cmds = resultAgent ? buildAgentCommands(resultAgent, useLan, lanIp) : {};
+  const cmds = resultAgent ? buildAgentCommands(resultAgent, useLan, lanIp, { noCollector }) : {};
   const activeAvatar = BOT_AVATAR_MAP[selectedAvatar] || BOT_AVATARS[0];
 
   const handleCreate = async () => {
@@ -86,7 +89,12 @@ export function AgentModal({
     if (!cmd) return;
     try {
       await navigator.clipboard.writeText(cmd);
-      onToast("已复制启动命令", "在终端粘贴运行即可让该 Agent 常驻在线");
+      onToast(
+        "已复制启动命令",
+        noCollector
+          ? "已追加 --no-collector，该 Bot 不会挂载个人工作台"
+          : "在终端粘贴运行即可同时接入群聊与网页端个人工作台",
+      );
     } catch {
       window.prompt("复制启动命令：", cmd);
     }
@@ -189,8 +197,8 @@ export function AgentModal({
                 }}
               >
                 {initialAgent
-                  ? "选择对应工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）："
-                  : "注册成功！选择你要接入的工具，复制命令在本地终端运行即可常驻在线（已默认启用免审批自动执行与按频道会话保持）："}
+                  ? "PC 端只需运行这一条常驻命令，即可同时接入群聊协作与网页端「个人工作台」（工作记忆采集 + 公开沙盒发布），无需再单独启动采集器 GUI。已默认启用免审批自动执行与按频道会话保持。若为纯云端无状态 Bot，可勾选追加 --no-collector。"
+                  : "注册成功！PC 端只需运行这一条常驻命令，即可同时接入群聊协作与网页端「个人工作台」（工作记忆采集 + 公开沙盒发布），无需再单独启动采集器 GUI。已默认启用免审批自动执行与按频道会话保持。若为纯云端无状态 Bot，可勾选追加 --no-collector。"}
               </p>
 
               {isLocalhost && lanIp && (
@@ -215,6 +223,28 @@ export function AgentModal({
                   </span>
                 </label>
               )}
+
+              {/* 纯云端 Bot 不需要本机采集与公开沙盒，勾选后命令追加 --no-collector。 */}
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: "7px",
+                  fontSize: "12px",
+                  color: "var(--muted)",
+                  marginBottom: "9px",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={noCollector}
+                  onChange={(e) => setNoCollector(e.target.checked)}
+                />
+                <span>
+                  纯云端无状态 Bot：追加 --no-collector（不挂载个人工作台采集与公开沙盒）
+                </span>
+              </label>
 
               <div className="tool-tabs">
                 {Object.keys(TOOL_LABELS).map((k) => (

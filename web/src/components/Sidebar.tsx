@@ -1,4 +1,5 @@
 import type { AuthMode, Participant, Room } from "../types";
+import type { ThemeMode } from "../utils/pwa";
 
 interface SidebarProps {
   wsConnected: boolean;
@@ -9,6 +10,11 @@ interface SidebarProps {
   currentUser: Participant | null;
   humans: Participant[];
   currentSenderId: string;
+  activeSection: "chat" | "console";
+  onlineConsoleAgentCount: number;
+  themeMode: ThemeMode;
+  onSwitchSection: (section: "chat" | "console") => void;
+  onCycleTheme: () => void;
   onSelectRoom: (roomId: string) => void;
   onOpenJoinModal: () => void;
   onOpenRoomModal: () => void;
@@ -17,6 +23,12 @@ interface SidebarProps {
   onLogout: () => void;
   onChangeSender: (senderId: string) => void;
 }
+
+const THEME_LABELS: Record<ThemeMode, string> = {
+  system: "◐ 自动",
+  light: "☀ 浅色",
+  dark: "☾ 深色",
+};
 
 export function Sidebar({
   wsConnected,
@@ -27,6 +39,11 @@ export function Sidebar({
   currentUser,
   humans,
   currentSenderId,
+  activeSection,
+  onlineConsoleAgentCount,
+  themeMode,
+  onSwitchSection,
+  onCycleTheme,
   onSelectRoom,
   onOpenJoinModal,
   onOpenRoomModal,
@@ -39,7 +56,7 @@ export function Sidebar({
   const canSwitchIdentity = authMode === "dev" || isAdmin;
 
   return (
-    <aside className="panel">
+    <aside className="panel sidebar-panel">
       <div className="brand">
         <div className="brand-left">
           <div className="brand-logo">P</div>
@@ -48,6 +65,32 @@ export function Sidebar({
         <span id="wsState" className={`conn-pill ${wsConnected ? "" : "offline"}`}>
           {wsConnected ? "实时在线" : "重连中"}
         </span>
+      </div>
+
+      <div className="sidebar-nav-pills" role="tablist" aria-label="主功能切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === "chat"}
+          className={`sidebar-nav-pill ${activeSection === "chat" ? "active" : ""}`}
+          onClick={() => onSwitchSection("chat")}
+        >
+          <span>💬 群聊协作</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === "console"}
+          className={`sidebar-nav-pill ${activeSection === "console" ? "active" : ""}`}
+          onClick={() => onSwitchSection("console")}
+        >
+          <span>🧠 个人工作台</span>
+          {onlineConsoleAgentCount > 0 && (
+            <span className="nav-online-badge" title={`${onlineConsoleAgentCount} 个在线工作台助手`}>
+              {onlineConsoleAgentCount}
+            </span>
+          )}
+        </button>
       </div>
 
       <div className="section-header">
@@ -65,10 +108,11 @@ export function Sidebar({
       <div id="roomList" className="list" style={{ flex: 1 }}>
         {rooms.map((r) => {
           const unread = unreadMentions[r.id] || 0;
+          const isActive = activeSection === "chat" && r.id === currentRoomId;
           return (
             <div
               key={r.id}
-              className={`room-item ${r.id === currentRoomId ? "active" : ""}`}
+              className={`room-item ${isActive ? "active" : ""}`}
               onClick={() => onSelectRoom(r.id)}
             >
               <span className="room-hash">#</span>
@@ -94,12 +138,21 @@ export function Sidebar({
             justifyContent: "space-between",
             alignItems: "center",
             gap: "4px",
+            flexWrap: "wrap",
           }}
         >
           <span id="identityHeaderLabel" style={{ color: "var(--muted)", fontWeight: 600 }}>
             当前登录身份
           </span>
-          <div style={{ display: "flex", gap: "4px" }}>
+          <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={onCycleTheme}
+              title="切换浅色 / 深色 / 跟随系统主题"
+            >
+              {THEME_LABELS[themeMode]}
+            </button>
             {authMode === "dev" && (
               <button
                 type="button"
@@ -122,25 +175,14 @@ export function Sidebar({
             )}
             {authMode === "password" && currentUser && (
               <button type="button" id="logoutBtn" className="pill-btn" onClick={onLogout}>
-                退出登录
+                退出
               </button>
             )}
           </div>
         </div>
 
         {authMode === "password" && currentUser && (
-          <div
-            id="authedUserBox"
-            style={{
-              marginTop: "6px",
-              padding: "7px 10px",
-              background: "#fff",
-              border: "1px solid var(--border-strong)",
-              borderRadius: "10px",
-              fontSize: "12.5px",
-              fontWeight: 600,
-            }}
-          >
+          <div id="authedUserBox" className="authed-user-box">
             {isAdmin
               ? `管理员: ${currentUser.display_name} (@${currentUser.handle})`
               : `${currentUser.display_name} (@${currentUser.handle})`}

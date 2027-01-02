@@ -1,5 +1,13 @@
 export type AuthMode = "dev" | "password";
 
+export interface RoomLastMessage {
+  seq: number;
+  sender_name: string;
+  sender_kind: "human" | "agent";
+  content_preview: string;
+  created_at: number;
+}
+
 export interface Room {
   id: string;
   name: string;
@@ -9,6 +17,29 @@ export interface Room {
   member_ids?: string[];
   message_count?: number;
   latest_seq?: number;
+  last_message?: RoomLastMessage | null;
+}
+
+export interface ConsoleMeta {
+  hostname?: string;
+  platform?: string;
+  collector_enabled?: boolean;
+  collector_auto_run?: boolean;
+  scheduler_leader?: boolean;
+  privacy_mode?: "standard" | "full_owner" | "disabled" | string;
+  allow_private_reads?: boolean;
+  last_collected_at?: string | null;
+}
+
+export interface ConsoleWsEvent {
+  type: "console.event";
+  agent_id: string;
+  job_id: string;
+  action: string;
+  event: "job.progress" | "job.done" | "job.error" | string;
+  stage?: string | null;
+  result?: unknown;
+  error?: string | null;
 }
 
 export interface Participant {
@@ -29,6 +60,8 @@ export interface Participant {
   status?: "online" | "thinking" | "offline";
   status_room_id?: string | null;
   status_detail?: string;
+  capabilities?: string[];
+  console_meta?: ConsoleMeta | null;
 }
 
 export interface ChatMessage {
@@ -117,5 +150,6 @@ export type ServerWsEvent =
       room_id: string | null;
       stage?: string;
     }
+  | ConsoleWsEvent
   | { type: "error"; error?: string }
   | { type: "pong"; ts?: number };

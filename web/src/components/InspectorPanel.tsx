@@ -11,6 +11,8 @@ interface InspectorPanelProps {
   currentSenderId: string;
   tasks: TaskItem[];
   auditLogs: AuditLogItem[];
+  isDrawer?: boolean;
+  onCloseDrawer?: () => void;
   onInsertMention: (name: string) => void;
   onOpenInviteMembers: () => void;
   onOpenAgentModal: () => void;
@@ -42,6 +44,8 @@ export function InspectorPanel({
   currentSenderId,
   tasks,
   auditLogs,
+  isDrawer = false,
+  onCloseDrawer,
   onInsertMention,
   onOpenInviteMembers,
   onOpenAgentModal,
@@ -61,10 +65,22 @@ export function InspectorPanel({
   const waitingCount = myTasks.filter((t) => t.status === "waiting_owner").length;
 
   return (
-    <aside className="panel">
+    <aside className={`panel inspector-panel ${isDrawer ? "inspector-drawer-panel" : ""}`}>
       <div className="brand">
         <h1 style={{ fontSize: "15px" }}>协作面板</h1>
-        <span className="conn-pill">零轮询</span>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          <span className="conn-pill">零轮询</span>
+          {isDrawer && onCloseDrawer && (
+            <button
+              type="button"
+              className="avatar-popup-close"
+              onClick={onCloseDrawer}
+              aria-label="关闭协作面板"
+            >
+              ×
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="inspector-tabs">
@@ -141,14 +157,7 @@ export function InspectorPanel({
                           {h.display_name}
                         </strong>
                         {isAdmin && h.has_password === false && (
-                          <span
-                            className="owner-tag"
-                            style={{
-                              color: "#b45309",
-                              background: "#fef3c7",
-                              marginLeft: "4px",
-                            }}
-                          >
+                          <span className="owner-tag warn-tag" style={{ marginLeft: "4px" }}>
                             未设密码
                           </span>
                         )}
@@ -269,13 +278,8 @@ export function InspectorPanel({
                         </button>
                         <button
                           type="button"
-                          className="pill-btn"
-                          style={{
-                            padding: "2px 7px",
-                            fontSize: "11px",
-                            color: "var(--red)",
-                            borderColor: "#fecaca",
-                          }}
+                          className="pill-btn danger-pill"
+                          style={{ padding: "2px 7px", fontSize: "11px" }}
                           onClick={() => onDeleteAgent(a.id, a.display_name)}
                         >
                           删除
@@ -325,6 +329,8 @@ export function InspectorPanel({
                   padding: "3px 7px",
                   borderRadius: "8px",
                   border: "1px solid var(--border-strong)",
+                  background: "var(--surface-soft)",
+                  color: "var(--text)",
                 }}
               >
                 <option value="2">2</option>
