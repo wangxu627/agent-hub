@@ -1514,6 +1514,15 @@ def normalize_hub_ws_url(hub_ws_url: str) -> str:
     return hub_ws_url.strip()
 
 
+class _CompletedAwaitable:
+    """Awaitable resolving immediately to None without unawaited-coroutine warnings."""
+
+    def __await__(self):
+        if False:
+            yield
+        return None
+
+
 class PersistentAgentDaemon:
     def __init__(
         self,
@@ -1534,6 +1543,8 @@ class PersistentAgentDaemon:
         no_collector: bool = False,
         console_cfg: Optional[Dict[str, Any]] = None,
         collector_service: Optional[CollectorService] = None,
+        manage_collector: bool = True,
+        log_prefix: str = "",
     ) -> None:
         self.hub_ws_url = normalize_hub_ws_url(hub_ws_url)
         self.token = token
@@ -1548,6 +1559,10 @@ class PersistentAgentDaemon:
         self.console_cfg = console_cfg or {}
         self.public_sandbox_cfg = public_sandbox_cfg or {}
         self.no_collector = bool(no_collector)
+        self.manage_collector = bool(manage_collector)
+        self.log_prefix = str(log_prefix or "").strip()
+        self.last_error: str = ""
+        self.auth_failed: bool = False
         self.agent_info: Dict[str, Any] = {}
         self.share_policy = share_policy or SharePolicy(
             privacy_file=privacy_file,
@@ -1562,6 +1577,7 @@ class PersistentAgentDaemon:
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self._stop_event = asyncio.Event()
         self._active_ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._close_ws_task: Optional[asyncio.Task[Any]] = None
 
         if collector_service is not None:
             self.collector_service: Optional[CollectorService] = collector_service
@@ -1692,8 +1708,36 @@ class PersistentAgentDaemon:
         parent = os.path.dirname(self.cursor_file) or "."
         return os.path.join(parent, "failed_deadletter.jsonl")
 
-    def stop(self) -> None:
+    def _log_tag(self) -> str:
+        return f"[Daemon] {self.log_prefix}" if self.log_prefix else "[Daemon]"
+
+    @property
+    def is_ws_connected(self) -> bool:
+        return bool(self._active_ws is not None and not self._active_ws.closed)
+
+    def request_stop(self) -> None:
         self._stop_event.set()
+
+    async def _close_active_ws(self) -> None:
+        ws = self._active_ws
+        if ws is not None and not ws.closed:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    def stop(self) -> Any:
+        """Stop the daemon; works both synchronously (`daemon.stop()`) and awaited (`await daemon.stop()`)."""
+        self._stop_event.set()
+        ws = self._active_ws
+        if ws is not None and not ws.closed:
+            try:
+                loop = asyncio.get_running_loop()
+                self._close_ws_task = loop.create_task(self._close_active_ws())
+                return self._close_ws_task
+            except RuntimeError:
+                pass
+        return _CompletedAwaitable()
 
     async def _heartbeat_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while not self._stop_event.is_set() and not ws.closed:
@@ -2213,17 +2257,20 @@ class PersistentAgentDaemon:
 
     async def run_forever(self) -> None:
         backoff = 1.0
+        self.last_error = ""
+        self.auth_failed = False
+        tag = self._log_tag()
         sep = "&" if "?" in self.hub_ws_url else "?"
         url = f"{self.hub_ws_url}{sep}token={self.token}"
         session_info = ""
         if isinstance(self.adapter, CLIAdapter):
             session_info = f" | session={self.adapter.session_mode or 'sliding-window'}"
         print(
-            f"[Daemon] Starting ({self.adapter.name}{session_info} | debounce={self.debounce_seconds:.1f}s) -> {self.hub_ws_url}",
+            f"{tag} Starting ({self.adapter.name}{session_info} | debounce={self.debounce_seconds:.1f}s) -> {self.hub_ws_url}",
             flush=True,
         )
         asyncio.create_task(self._refresh_work_ledger_async())
-        if self.collector_service is not None:
+        if self.collector_service is not None and self.manage_collector:
             await self.collector_service.start()
 
         try:
@@ -2232,8 +2279,10 @@ class PersistentAgentDaemon:
                     async with aiohttp.ClientSession() as session:
                         async with session.ws_connect(url, heartbeat=20.0) as ws:
                             self._active_ws = ws
+                            self.last_error = ""
+                            self.auth_failed = False
                             backoff = 1.0
-                            print("[Daemon] WebSocket connected!", flush=True)
+                            print(f"{tag} WebSocket connected!", flush=True)
                             hb_task = asyncio.create_task(self._heartbeat_loop(ws))
                             try:
                                 async for raw in ws:
@@ -2244,7 +2293,7 @@ class PersistentAgentDaemon:
                                             self.agent_info = event["agent"]
                                             rooms = event.get("rooms") or []
                                             print(
-                                                f"[Daemon] Online as @{self.agent_info['handle']} "
+                                                f"{tag} Online as @{self.agent_info['handle']} "
                                                 f"({self.agent_info['display_name']}) | rooms={rooms}",
                                                 flush=True,
                                             )
@@ -2253,7 +2302,7 @@ class PersistentAgentDaemon:
                                         elif etype == "replay.done":
                                             cnt = event.get("replayed_count", 0)
                                             if cnt:
-                                                print(f"[Daemon] Replayed {cnt} missed message(s).", flush=True)
+                                                print(f"{tag} Replayed {cnt} missed message(s).", flush=True)
                                         elif etype == "message.created":
                                             self._enqueue_message_event(ws, event)
                                         elif etype == "console.rpc.request":
@@ -2265,35 +2314,42 @@ class PersistentAgentDaemon:
                                     self._active_ws = None
                                 hb_task.cancel()
                 except aiohttp.WSServerHandshakeError as exc:
+                    self.last_error = f"HTTP {exc.status}: {exc.message or exc}"
                     if exc.status in (401, 403):
+                        self.auth_failed = True
                         print(
-                            f"[Daemon 错误] Token 认证被服务端拒绝 (HTTP {exc.status})！\n"
+                            f"{tag} [错误] Token 认证被服务端拒绝 (HTTP {exc.status})！\n"
                             f"请确认服务端正在使用包含该 Agent 的数据库，或在网页中重新注册 Bot 获取最新 Token。",
                             file=sys.stderr,
                             flush=True,
                         )
                         break
                     print(
-                        f"[Daemon] Handshake failed ({exc}). Reconnecting in {backoff:.1f}s...",
+                        f"{tag} Handshake failed ({exc}). Reconnecting in {backoff:.1f}s...",
                         file=sys.stderr,
                         flush=True,
                     )
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
+                    self.last_error = str(exc)
                     print(
-                        f"[Daemon] Connection failed ({exc}). Reconnecting in {backoff:.1f}s...",
+                        f"{tag} Connection failed ({exc}). Reconnecting in {backoff:.1f}s...",
                         file=sys.stderr,
                         flush=True,
                     )
 
                 if self._stop_event.is_set():
                     break
-                await asyncio.sleep(backoff)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                    break
+                except asyncio.TimeoutError:
+                    pass
                 backoff = min(backoff * 2.0, 30.0)
         finally:
             self._active_ws = None
-            if self.collector_service is not None:
+            if self.collector_service is not None and self.manage_collector:
                 await self.collector_service.stop()
 
 
