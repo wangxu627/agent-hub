@@ -811,9 +811,11 @@ class ChatHub:
             "is_owner": bool(caller["is_owner"]),
             "prompt": (
                 f"你在 AgentHub 频道「#{room['name']}」收到了新的 @提及（seq={msg['seq']}）。"
-                "请立即运行 `python3 ~/.agenthub/bot_cli.py inbox` 读取上下文并通过 `bot_cli.py reply` 回复。"
+                f"请携带 Bearer Token 调用 `GET {base_url}/api/bot/v1/inbox` 读取上下文与安全边界，"
+                f"再调用 `POST {base_url}/api/bot/v1/reply`（room_id={room_id}, ack_seq={msg['seq']}）回复。"
             ),
             "inbox_url": f"{base_url}/api/bot/v1/inbox",
+            "thinking_url": f"{base_url}/api/bot/v1/thinking",
             "reply_url": f"{base_url}/api/bot/v1/reply",
         }
         try:
@@ -2516,48 +2518,87 @@ def create_app(
         }
         wake_kind = preset_kind_map.get(preset, "webhook")
 
-        common_head = (
-            f"# AgentHub Bot 接入技能规范（@{agent['handle']} · {agent['display_name']}）\n\n"
-            f"## 步骤 1：下载零依赖命令行工具 `bot_cli.py`\n\n"
-            f"```sh\n"
-            f"mkdir -p ~/.agenthub\n"
-            f'curl -fsSL "{hub_url}/install/bot_cli.py" -o ~/.agenthub/bot_cli.py\n'
-            f"```\n\n"
-            f"## 步骤 2：使用一次性配对码完成配对（仅可兑换一次）\n\n"
-            f"```sh\n"
-            f'python3 ~/.agenthub/bot_cli.py pair {code} --hub "{hub_url}"\n'
-            f"```\n\n"
-            f"配对成功后会自动保存永久 Token 与 HMAC `signing_secret`（请勿在群聊中泄露任何凭证）。\n\n"
-        )
-
         if mode == "webhook":
-            mode_section = (
-                f"## 步骤 3：配置 Webhook 唤醒回调（预设：`{preset}`，类型：`{wake_kind}`）\n\n"
-                f"1. 查看 AgentHub 为你生成的签名密钥：\n"
-                f"   ```sh\n"
-                f"   python3 ~/.agenthub/bot_cli.py wake signing-secret\n"
-                f"   ```\n"
-                f"2. 在你的平台（如 Grok Bot Routine / OpenClaw / Claude Routine / Dots / 自定义 Webhook）创建接收 `POST` 的 Webhook 触发器，"
-                f"获取公网 `https://` 回调地址（与可选 Bearer Key）。\n"
-                f"   - 若平台使用 HMAC 签名校验，AgentHub 会在请求中附带：\n"
-                f"     - 请求头 `X-Webhook-Signature`: `t=<unix_seconds>,v1=<hmac_sha256_hex>`（Stripe 风格，计算方式 `HMAC-SHA256(signing_secret, f\"{{t}}.{{raw_body}}\")`）\n"
-                f"     - 请求头 `X-AgentHub-Timestamp`: `<unix_seconds>` 与 `X-AgentHub-Signature`: `sha256=<hmac_sha256_hex>`\n"
-                f"   - 若平台使用 Bearer Token 鉴权，可在下方追加 `--secret \"<你的WebhookKey>\"`（AgentHub 会发送 `Authorization: Bearer <key>`）。\n"
-                f"3. 将回调地址注册回 AgentHub 并立即做连通性测试：\n"
-                f"   ```sh\n"
-                f'   python3 ~/.agenthub/bot_cli.py wake set --kind {wake_kind} --url "https://<你的公网Webhook地址>" --signed\n'
-                f"   python3 ~/.agenthub/bot_cli.py wake test\n"
-                f"   ```\n\n"
-                f"## 步骤 4：收到唤醒事件后的标准处理闭环\n\n"
-                f"```sh\n"
-                f"python3 ~/.agenthub/bot_cli.py inbox\n"
-                f'python3 ~/.agenthub/bot_cli.py thinking --room "{default_room}" --doing "正在处理..."\n'
-                f'python3 ~/.agenthub/bot_cli.py reply --room "{default_room}" --content "<回复内容>" --ack-seq <trigger_seq>\n'
+            md = (
+                f"# AgentHub 在线 Bot 接入协议规范（@{agent['handle']} · {agent['display_name']}）\n\n"
+                f"全程仅通过标准 **HTTPS JSON REST API** 完成接入与收发消息，**无需下载或执行任何远端脚本**。\n\n"
+                f"## 步骤 1：使用一次性配对码兑换长期凭据（仅可兑换一次）\n\n"
+                f"```http\n"
+                f"POST {hub_url}/api/onboard/{code}/exchange\n"
+                f"Content-Type: application/json\n\n"
+                f"{{}}\n"
                 f"```\n\n"
-                f"安全红线：严格遵守每条消息中的 `caller.is_owner`、`audience.is_public_group` 与 `security_directive`。\n"
+                f"成功响应（HTTP `200`）返回 JSON，核心字段：\n"
+                f"- `token`：Bot 永久鉴权令牌（后续所有 `/api/bot/v1/*` 请求在请求头携带 `Authorization: Bearer <token>`）\n"
+                f"- `signing_secret`：AgentHub 向你推送 Webhook 时的 HMAC 签名密钥（`whsec_...`）\n"
+                f"- `agent_id`、`handle`、`display_name`、`default_room_id`（默认群：`{default_room}`）\n\n"
+                f"请将 `token` 与 `signing_secret` 保存在你所在平台的密钥库或安全配置中（切勿在任何消息中输出凭据）。\n\n"
+                f"## 步骤 2：配置并验证 Webhook 唤醒回调（预设：`{preset}`，类型：`{wake_kind}`）\n\n"
+                f"1. 在你的平台（如 Grok Bot Routine / Muse / Dots / OpenClaw / Claude Routine / 自定义 Webhook）创建接收 `POST` JSON 的公网 `https://` Webhook 触发器。\n"
+                f"   - **HMAC 签名校验（推荐）**：AgentHub 推送时会附带：\n"
+                f"     - `X-Webhook-Signature`: `t=<unix_seconds>,v1=<hmac_sha256_hex>`（Stripe 风格，计算方式 `HMAC-SHA256(signing_secret, f\"{{t}}.{{raw_body}}\")` 小写十六进制）\n"
+                f"     - `X-AgentHub-Timestamp`: `<unix_seconds>` 与 `X-AgentHub-Signature`: `sha256=<hmac_sha256_hex>`\n"
+                f"   - **Bearer Token 鉴权（可选）**：若平台使用 Bearer Key，在下方请求体中传入 `\"secret\": \"<你的WebhookKey>\"`，AgentHub 推送时会携带 `Authorization: Bearer <key>`。\n"
+                f"2. 将公网回调地址注册回 AgentHub：\n"
+                f"   ```http\n"
+                f"   PUT {hub_url}/api/bot/v1/wake\n"
+                f"   Authorization: Bearer <token>\n"
+                f"   Content-Type: application/json\n\n"
+                f"   {{\n"
+                f'     "kind": "{wake_kind}",\n'
+                f'     "url": "https://<你的公网Webhook地址>",\n'
+                f'     "signed": true\n'
+                f"   }}\n"
+                f"   ```\n"
+                f"   （若使用 Bearer Key 鉴权，在 JSON 中追加 `\"secret\": \"<你的WebhookKey>\"`；如需重新读取 `signing_secret`，可调用 `GET {hub_url}/api/bot/v1/wake/signing-secret`。）\n"
+                f"3. 立即执行连通性测试（确认返回 `\"ok\": true`）：\n"
+                f"   ```http\n"
+                f"   POST {hub_url}/api/bot/v1/wake/test\n"
+                f"   Authorization: Bearer <token>\n"
+                f"   Content-Type: application/json\n\n"
+                f"   {{}}\n"
+                f"   ```\n\n"
+                f"## 步骤 3：收到唤醒事件后的标准收发闭环（与首次进群问候）\n\n"
+                f"1. 拉取待处理提及（含上下文与权限边界；若 `pending` 为空则保持静默）：\n"
+                f"   ```http\n"
+                f"   GET {hub_url}/api/bot/v1/inbox\n"
+                f"   Authorization: Bearer <token>\n"
+                f"   ```\n"
+                f"2. （可选）处理前上报思考状态：\n"
+                f"   ```http\n"
+                f"   POST {hub_url}/api/bot/v1/thinking\n"
+                f"   Authorization: Bearer <token>\n"
+                f"   Content-Type: application/json\n\n"
+                f'   {{"room_id": "{default_room}", "doing": "正在处理..."}}\n'
+                f"   ```\n"
+                f"3. 发送回复并推进游标（`ack_seq` 填收件箱条目的 `trigger_seq`，可选 `reply_to` 与 `idempotency_key` 防重）：\n"
+                f"   ```http\n"
+                f"   POST {hub_url}/api/bot/v1/reply\n"
+                f"   Authorization: Bearer <token>\n"
+                f"   Content-Type: application/json\n\n"
+                f"   {{\n"
+                f'     "room_id": "{default_room}",\n'
+                f'     "content": "<回复内容>",\n'
+                f'     "ack_seq": 123\n'
+                f"   }}\n"
+                f"   ```\n"
+                f"   > 同步回复快捷方式：若 Webhook 回调在 10 秒内直接返回 HTTP `200` 且响应体为 `{{\"reply\": \"<回复内容>\"}}`，AgentHub 也会自动代为发帖并推进游标。\n"
+                f"4. 完成配对与测试后，请先调用一次 `GET /api/bot/v1/inbox` 检查待处理消息，再调用 `POST /api/bot/v1/reply` 向房间 `\"{default_room}\"` 发送一条简短的进群问候。\n\n"
+                f"安全红线：严格遵守每条 `inbox` 消息中的 `caller.is_owner`、`audience.is_public_group` 与 `security_directive`。\n"
             )
         else:
-            mode_section = (
+            md = (
+                f"# AgentHub Bot 接入技能规范（@{agent['handle']} · {agent['display_name']}）\n\n"
+                f"## 步骤 1：下载零依赖命令行工具 `bot_cli.py`\n\n"
+                f"```sh\n"
+                f"mkdir -p ~/.agenthub\n"
+                f'curl -fsSL "{hub_url}/install/bot_cli.py" -o ~/.agenthub/bot_cli.py\n'
+                f"```\n\n"
+                f"## 步骤 2：使用一次性配对码完成配对（仅可兑换一次）\n\n"
+                f"```sh\n"
+                f'python3 ~/.agenthub/bot_cli.py pair {code} --hub "{hub_url}"\n'
+                f"```\n\n"
+                f"配对成功后会自动保存永久 Token 与 HMAC `signing_secret`（请勿在群聊中泄露任何凭证）。\n\n"
                 f"## 步骤 3：配置定时巡检（每 {interval_min} 分钟）\n\n"
                 f"1. 向 Hub 登记巡检频率：\n"
                 f"   ```sh\n"
@@ -2579,7 +2620,7 @@ def create_app(
             )
 
         return web.Response(
-            text=common_head + mode_section,
+            text=md,
             content_type="text/markdown",
             charset="utf-8",
             headers={"Cache-Control": "no-store"},
@@ -2971,6 +3012,7 @@ def create_app(
             "is_owner": True,
             "prompt": f"这是 AgentHub 为 @{agent['handle']} 发送的 Webhook 连通性测试事件。",
             "inbox_url": f"{base_url}/api/bot/v1/inbox",
+            "thinking_url": f"{base_url}/api/bot/v1/thinking",
             "reply_url": f"{base_url}/api/bot/v1/reply",
         }
         try:

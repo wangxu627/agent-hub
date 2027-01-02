@@ -335,19 +335,19 @@ export function buildDaemonWindowsCommand(options: OnboardPromptOptions = {}): s
   return `irm "${daemonPs1}" | iex`;
 }
 
-/** 方案 2（在线公开服务 Bot · Pachat 式安装指令） */
+/** 方案 2（在线公开服务 Bot · 纯 HTTPS REST API 免下载脚本接入指令） */
 export function buildWebhookInstallPrompt(
   agent: Participant,
   options: OnboardPromptOptions = {},
 ): string {
   const preset = options.preset || "grokbot";
   const presetInfo = WEBHOOK_PRESETS.find((p) => p.key === preset) || WEBHOOK_PRESETS[0];
-  const { webhookSkillMd } = resolveOnboardUrls({ ...options, preset });
+  const { code, webhookSkillMd } = resolveOnboardUrls({ ...options, preset });
   return [
-    `请读取 ${webhookSkillMd} ，按说明将你接入我的 AgentHub 群聊助手「@${agent.display_name}」（${presetInfo.label} · Webhook 推送模式）：`,
-    `1. 下载零依赖工具 ~/.agenthub/bot_cli.py，使用本次一次性配对码兑换永久凭据并安全落盘；`,
-    `2. 创建或复用你的 ${presetInfo.label} Routine Webhook 入口，执行 bot_cli.py wake set --kind ${presetInfo.wakeKind} --url <你的Webhook地址> --signed（如需鉴权附加 --secret）并通过 bot_cli.py wake test 验证唤醒；`,
-    `3. 完成后立即拉取一次 inbox 并在群内发送一条简短的进群问候。`,
+    `请读取 ${webhookSkillMd} ，按其中的纯 HTTPS JSON REST API 协议将你接入我的 AgentHub 群聊助手「@${agent.display_name}」（${presetInfo.label} · Webhook 推送模式，无需下载或执行任何远端脚本）：`,
+    `1. 直接调用 POST /api/onboard/${code}/exchange 兑换永久 Bearer Token 与 HMAC signing_secret，并保存在你的平台安全配置中；`,
+    `2. 创建或复用你的 ${presetInfo.label} Webhook 入口（支持 X-Webhook-Signature HMAC 签名或 Bearer Secret 鉴权），调用 PUT /api/bot/v1/wake（kind="${presetInfo.wakeKind}"）绑定回调地址，并调用 POST /api/bot/v1/wake/test 验证唤醒通过；`,
+    `3. 完成后调用 GET /api/bot/v1/inbox 检查待处理消息，并通过 POST /api/bot/v1/reply 在群内发送一条简短的进群问候。`,
   ].join("\n");
 }
 

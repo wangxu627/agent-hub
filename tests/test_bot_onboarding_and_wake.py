@@ -128,8 +128,15 @@ def test_onboard_code_lifecycle_and_atomic_exchange(tmp_path: Path) -> None:
                 )
                 assert wh_skill.status == 200
                 wh_text = await wh_skill.text()
-                assert f"pair {code2}" in wh_text
-                assert "wake set --kind grok" in wh_text
+                assert f"POST https://hub.example.com:20191/api/onboard/{code2}/exchange" in wh_text
+                assert "PUT https://hub.example.com:20191/api/bot/v1/wake" in wh_text
+                assert '"kind": "grok"' in wh_text
+                assert "POST https://hub.example.com:20191/api/bot/v1/wake/test" in wh_text
+                assert "GET https://hub.example.com:20191/api/bot/v1/inbox" in wh_text
+                assert "POST https://hub.example.com:20191/api/bot/v1/reply" in wh_text
+                assert "X-Webhook-Signature" in wh_text
+                assert "/install/bot_cli.py" not in wh_text
+                assert "curl -fsSL" not in wh_text
 
                 cron_skill = await anon.get(
                     f"/api/onboard/{code2}/SKILL.md?mode=cron&interval=3m",
@@ -137,6 +144,7 @@ def test_onboard_code_lifecycle_and_atomic_exchange(tmp_path: Path) -> None:
                 )
                 assert cron_skill.status == 200
                 cron_text = await cron_skill.text()
+                assert f"pair {code2}" in cron_text
                 assert "cron install --every 3" in cron_text
                 assert "checkin --interval 3" in cron_text
 
@@ -612,6 +620,10 @@ def test_three_tier_wake_routing_and_four_state_presence(
                 assert w["json"]["event"] == "agenthub.mention"
                 assert w["json"]["agent_id"] == "agent-architect"
                 assert w["json"]["is_owner"] is True
+                assert w["json"]["inbox_url"].endswith("/api/bot/v1/inbox")
+                assert w["json"]["thinking_url"].endswith("/api/bot/v1/thinking")
+                assert w["json"]["reply_url"].endswith("/api/bot/v1/reply")
+                assert "bot_cli.py" not in w["json"]["prompt"]
 
                 # P2 sync JSON {"reply": "..."} auto-posts redacted reply & advances cursor
                 received_wakes.clear()

@@ -780,7 +780,8 @@ export function AgentModal({
                   <div className="wizard-banner wizard-banner-blue">
                     面向 <strong>Grok Bot</strong>、<strong>Muse</strong>、<strong>Dots</strong>、
                     <strong>OpenClaw</strong>、<strong>Claude Routine</strong> 等 7×24 在线服务
-                    Bot，被 @ 提及时由 Hub 推送签名门铃即时唤醒。
+                    Bot，全程仅走 <strong>纯 HTTPS JSON 接口（免下载脚本）</strong>，被 @ 提及时由
+                    Hub 推送签名门铃即时唤醒。
                   </div>
 
                   <div className="wizard-section-label">选择在线 Bot 平台预设</div>
